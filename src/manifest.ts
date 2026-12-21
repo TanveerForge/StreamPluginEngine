@@ -1,8 +1,12 @@
+import path from "node:path";
+
+import { normalizeDomainPattern } from "./network.js";
 import { isValidStoreKey } from "./store.js";
 import type {
   ManifestValidationResult,
   PluginManifest,
   PluginSetting,
+  PluginSubProvider,
 } from "./types.js";
 
 /**
@@ -27,6 +31,7 @@ const KNOWN_FIELDS: ReadonlySet<string> = new Set([
   "apiVersion",
   "mirrors",
   "settings",
+  "providers",
 ]);
 
 /**
@@ -67,6 +72,11 @@ const SETTING_TYPES: ReadonlySet<string> = new Set([
 
 /** Maximum entries in a `select` setting's `options` list. */
 const MAX_SETTING_OPTIONS = 16;
+/** Maximum declared settings in one manifest. */
+const MAX_SETTINGS = 64;
+const MAX_SETTING_LABEL_LENGTH = 100;
+const MAX_SETTING_DESCRIPTION_LENGTH = 500;
+const MAX_PROVIDERS = 64;
 
 /**
  * Validates ONE declared setting. Returns human-readable problems (empty
@@ -119,11 +129,19 @@ function validateSetting(
     return errors;
   }
 
-  if (label !== undefined && typeof label !== "string") {
-    errors.push(`${where}.label must be a string`);
+  if (label !== undefined) {
+    if (typeof label !== "string") {
+      errors.push(`${where}.label must be a string`);
+    } else if (label.length > MAX_SETTING_LABEL_LENGTH) {
+      errors.push(`${where}.label exceeds ${MAX_SETTING_LABEL_LENGTH} characters`);
+    }
   }
-  if (description !== undefined && typeof description !== "string") {
-    errors.push(`${where}.description must be a string`);
+  if (description !== undefined) {
+    if (typeof description !== "string") {
+      errors.push(`${where}.description must be a string`);
+    } else if (description.length > MAX_SETTING_DESCRIPTION_LENGTH) {
+      errors.push(`${where}.description exceeds ${MAX_SETTING_DESCRIPTION_LENGTH} characters`);
+    }
   }
 
   const validOptions =
@@ -143,9 +161,14 @@ function validateSetting(
         `${where}.options must list 2-${MAX_SETTING_OPTIONS} values`,
       );
     }
+    const seenOptions = new Set<string>();
     validOptions.forEach((option, optionIndex) => {
       if (typeof option !== "string" || option.length === 0) {
         errors.push(`${where}.options[${optionIndex}] must be a non-empty string`);
+      } else if (seenOptions.has(option)) {
+        errors.push(`${where}.options[${optionIndex}] duplicates '${option}'`);
+      } else {
+        seenOptions.add(option);
       }
     });
   }
@@ -218,6 +241,7 @@ export function validateManifest(input: unknown): ManifestValidationResult {
     apiVersion,
     mirrors,
     settings,
+    providers,
   } = input;
   const errors: string[] = [];
 
@@ -268,6 +292,21 @@ export function validateManifest(input: unknown): ManifestValidationResult {
     errors.push(
       "Plugin manifest: 'entry' must not contain path traversal ('..')",
     );
+  } else {
+    const normalizedEntry = path.posix.normalize(entry);
+    if (
+      normalizedEntry === "." ||
+      normalizedEntry === "" ||
+      normalizedEntry.endsWith("/")
+    ) {
+      errors.push(
+        "Plugin manifest: 'entry' must point to a file inside the plugin directory",
+      );
+    } else if (normalizedEntry.toLowerCase() === "manifest.json") {
+      errors.push(
+        "Plugin manifest: 'entry' must not collide with 'manifest.json'",
+      );
+    }
   }
 
   if (author !== undefined && typeof author !== "string") {
@@ -287,6 +326,10 @@ export function validateManifest(input: unknown): ManifestValidationResult {
           errors.push(
             `Plugin manifest: 'domains[${index}]' must be a non-empty string`,
           );
+        } else if (normalizeDomainPattern(domain) === null) {
+          errors.push(
+            `Plugin manifest: 'domains[${index}]' is not a valid domain pattern ('${domain}')`,
+          );
         }
       });
     }
@@ -301,6 +344,10 @@ export function validateManifest(input: unknown): ManifestValidationResult {
           errors.push(
             `Plugin manifest: 'mirrors[${index}]' must be a non-empty string`,
           );
+        } else if (normalizeDomainPattern(mirror) === null) {
+          errors.push(
+            `Plugin manifest: 'mirrors[${index}]' is not a valid domain pattern ('${mirror}')`,
+          );
         }
       });
     }
@@ -310,9 +357,66 @@ export function validateManifest(input: unknown): ManifestValidationResult {
     if (!Array.isArray(settings)) {
       errors.push("Plugin manifest: 'settings' must be an array of objects");
     } else {
+      if (settings.length > MAX_SETTINGS) {
+        errors.push(
+          `Plugin manifest: 'settings' must list at most ${MAX_SETTINGS} entries`,
+        );
+      }
       const seenKeys = new Set<string>();
       settings.forEach((setting, index) => {
         errors.push(...validateSetting(setting, index, mirrors, seenKeys));
+      });
+    }
+  }
+
+  if (providers !== undefined) {
+    if (!Array.isArray(providers)) {
+      errors.push("Plugin manifest: 'providers' must be an array of objects");
+    } else {
+      if (providers.length > MAX_PROVIDERS) {
+        errors.push(
+          `Plugin manifest: 'providers' must list at most ${MAX_PROVIDERS} entries`,
+        );
+      }
+      const seenProviders = new Set<string>();
+      providers.forEach((provider, index) => {
+        const where = `Plugin manifest: 'providers[${index}]'`;
+        if (!isPlainObject(provider)) {
+          errors.push(`${where} must be an object`);
+          return;
+        }
+        for (const field of Object.keys(provider)) {
+          if (!["id", "name", "baseUrl", "mirrors"].includes(field)) {
+            errors.push(`${where} has an unknown field '${field}'`);
+          }
+        }
+        const { id: pid, name: pname, baseUrl, mirrors: pmirrors } = provider;
+        if (typeof pid !== "string" || !ID_PATTERN.test(pid)) {
+          errors.push(`${where}.id must match the plugin id pattern`);
+        } else if (seenProviders.has(pid)) {
+          errors.push(`${where}.id '${pid}' is declared more than once`);
+        } else {
+          seenProviders.add(pid);
+        }
+        if (typeof pname !== "string" || pname.trim().length === 0) {
+          errors.push(`${where}.name must be a non-empty string`);
+        }
+        if (baseUrl !== undefined) {
+          if (typeof baseUrl !== "string" || normalizeDomainPattern(baseUrl) === null) {
+            errors.push(`${where}.baseUrl must be a valid domain pattern`);
+          }
+        }
+        if (pmirrors !== undefined) {
+          if (!Array.isArray(pmirrors)) {
+            errors.push(`${where}.mirrors must be an array of strings`);
+          } else {
+            pmirrors.forEach((m, mi) => {
+              if (typeof m !== "string" || normalizeDomainPattern(m) === null) {
+                errors.push(`${where}.mirrors[${mi}] must be a valid domain pattern`);
+              }
+            });
+          }
+        }
       });
     }
   }
@@ -361,6 +465,9 @@ export function validateManifest(input: unknown): ManifestValidationResult {
   }
   if (Array.isArray(settings)) {
     manifest.settings = settings as PluginSetting[];
+  }
+  if (Array.isArray(providers)) {
+    manifest.providers = providers as PluginSubProvider[];
   }
 
   return { ok: true, manifest };

@@ -27,7 +27,8 @@ export const ENGINE_PHASE = 6 as const;
 export { ENGINE_API_VERSION, validateManifest } from "./manifest.js";
 export { MANIFEST_FILE_NAME, PluginLoader } from "./loader.js";
 export { PluginManager } from "./manager.js";
-export { PluginRuntime } from "./runtime.js";
+export { PluginPool, PluginRuntime } from "./runtime.js";
+export type { PluginPoolOptions } from "./runtime.js";
 
 export {
   DEFAULT_HTTP_LIMITS,
@@ -37,6 +38,7 @@ export {
 } from "./http.js";
 
 export type {
+  HttpCacheOptions,
   HttpClientOptions,
   HttpErrorObject,
   HttpErrorCode,
@@ -49,6 +51,7 @@ export type {
 
 export {
   DEFAULT_NETWORK_POLICY,
+  DnsCache,
   checkDeclaredDomain,
   checkRequestTarget,
   classifyAddress,
@@ -58,25 +61,36 @@ export {
   isHostAllowed,
   isSubdomainOnlyPattern,
   normalizeDomainPattern,
+  resolveAndCheckTarget,
 } from "./network.js";
 
 export type {
   AddressClass,
   AddressResolver,
+  DnsCacheOptions,
   NetworkDecision,
   NetworkPolicy,
+  PinnedAddress,
 } from "./network.js";
 
 export {
+  HTML_EXTRACT_FIELDS,
   PHASE5_LIMITS,
   PHASE5_ERROR_CODES,
   Phase5Error,
-  parseHtml,
-  selectHtml,
+  extractAttrDom,
   extractHtml,
+  extractHtmlDom,
+  extractTextDom,
+  parseHtml,
+  parseHtmlDom,
+  selectHtml,
+  selectHtmlDom,
+  selectOneHtmlDom,
 } from "./phase5.js";
 
 export type {
+  HtmlExtractField,
   Phase5ErrorCode,
   Phase5ErrorObject,
   HtmlDocument,
@@ -90,7 +104,9 @@ export type { PluginJson, PluginHtml, PluginHtml2 } from "./phase5-types.js";
 export {
   RESULT_LIMITS,
   RESULT_ERROR_CODES,
+  SKIP_TIMING_TYPES,
   SOURCE_RESULT_FORMATS,
+  SOURCE_RESULT_HDR_FORMATS,
   SOURCE_RESULT_TYPES,
   normalizeSourceResults,
 } from "./results.js";
@@ -99,21 +115,36 @@ export type {
   PlaybackHeaders,
   ResultErrorCode,
   ResultErrorObject,
+  SkipTimingType,
   SourceResult,
   SourceResultFormat,
+  SourceResultHdr,
   SourceResultType,
   SourceResultValidationResult,
+  SourceSkipTiming,
   SourceSubtitle,
 } from "./results.js";
 
-export { PluginCoordinator, qualityScore } from "./coordinator.js";
+export {
+  MirrorHealthTracker,
+  PluginCoordinator,
+  PluginReliabilityTracker,
+  probeTopSources,
+  qualityScore,
+  rankSources,
+  scoreSource,
+} from "./coordinator.js";
 
 export type {
   CollectSourcesResult,
+  CollectSourcesStreamOptions,
   FanOutStats,
   PluginCoordinatorOptions,
   PluginExecutor,
   PluginRunOutcome,
+  ProbeResult,
+  RankingPolicy,
+  SourceBatchEvent,
 } from "./coordinator.js";
 
 export {
@@ -127,6 +158,7 @@ export {
   STORE_LIMITS,
 } from "./store.js";
 export type {
+  PluginStoreSurface,
   StoreBackend,
   StoreError,
   StoreErrorCode,
@@ -134,6 +166,7 @@ export type {
 
 export {
   compareVersions,
+  createRegistryEntry,
   PluginRegistry,
   REGISTRY_ERROR_CODES,
   REGISTRY_FEED_FORMAT,
@@ -143,7 +176,9 @@ export {
 } from "./registry.js";
 export type {
   InstalledPlugin,
+  MirrorDelta,
   PluginRegistryOptions,
+  RegistryBundleFile,
   RegistryError,
   RegistryErrorCode,
   RegistryFeed,
@@ -153,9 +188,29 @@ export type {
   RegistryUpdate,
 } from "./registry.js";
 
+export {
+  base64Decode,
+  base64Encode,
+  buildUrl,
+  hmacSha256Hex,
+  parseM3u8,
+  parseQueryString,
+  sha256HexPure,
+} from "./sdk.js";
 export type {
+  M3u8MediaTrack,
+  M3u8Segment,
+  M3u8Variant,
+  ParsedM3u8,
+} from "./sdk.js";
+
+export type {
+  ExecutionTrace,
   KnownCapability,
+  MediaRequest,
+  PluginExecuteOptions,
   PluginSetting,
+  PluginSubProvider,
   StandardCapability,
   ManifestValidationResult,
   Plugin,

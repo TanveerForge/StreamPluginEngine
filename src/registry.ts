@@ -28,6 +28,7 @@ import { createHash } from "node:crypto";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
+import { normalizeDomainPattern } from "./network.js";
 import { HttpClient } from "./http.js";
 import { validateManifest } from "./manifest.js";
 import type { NetworkPolicy, AddressResolver } from "./network.js";
@@ -62,6 +63,16 @@ export interface RegistryError {
   message: string;
 }
 
+/** One additional verified module/asset inside a multi-file plugin bundle. */
+export interface RegistryBundleFile {
+  /** Path relative to the plugin directory (forward slashes, no traversal). */
+  path: string;
+  /** Download URL for this file. */
+  url: string;
+  /** Lowercase hex sha256 of this file's UTF-8 bytes. */
+  sha256: string;
+}
+
 /** One installable plugin, as declared by a feed. */
 export interface RegistryPluginEntry {
   /** Manifest id this entry provides. */
@@ -81,12 +92,26 @@ export interface RegistryPluginEntry {
    * supply-chain hazard.
    */
   sha256: string;
+  /**
+   * Optional lowercase hex sha256 of the manifest bytes. Recommended so
+   * a tampered manifest cannot widen `domains`, `mirrors`, or `providers`.
+   */
+  manifestSha256?: string;
   /** Optional plugin API version this build targets. */
   apiVersion?: number;
   description?: string;
   author?: string;
   /** Free-form tags (e.g. `movies`, `anime`) for catalog UIs. */
   tags?: readonly string[];
+  /** Optional additional verified files (e.g. shared guest helper modules). */
+  files?: readonly RegistryBundleFile[];
+}
+
+/** Verified mirror-domain delta update (heal dead domains without republishing JS). */
+export interface MirrorDelta {
+  pluginId: string;
+  mirrors: string[];
+  updatedAt?: string;
 }
 
 export interface RegistryFeed {
@@ -144,6 +169,7 @@ export interface RegistryUpdate {
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
+const REGISTRY_ID_PATTERN = /^[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)*$/;
 const SEMVER_CORE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 
@@ -248,19 +274,38 @@ export function validateRegistryFeed(input: unknown): RegistryFeedValidation {
           "url",
           "manifestUrl",
           "sha256",
+          "manifestSha256",
           "apiVersion",
           "description",
           "author",
           "tags",
+          "files",
         ].includes(field)
       ) {
         errors.push(`${where} has an unknown field '${field}'`);
       }
     }
-    const { id, name: entryName, version: entryVersion, url, manifestUrl, sha256, apiVersion, description: entryDescription, author, tags } = plugin;
+    const {
+      id,
+      name: entryName,
+      version: entryVersion,
+      url,
+      manifestUrl,
+      sha256,
+      manifestSha256,
+      apiVersion,
+      description: entryDescription,
+      author,
+      tags,
+      files,
+    } = plugin;
 
     if (typeof id !== "string" || id.length === 0) {
       errors.push(`${where}.id must be a non-empty string`);
+    } else if (!REGISTRY_ID_PATTERN.test(id)) {
+      errors.push(
+        `${where}.id must be lowercase letters, digits, and hyphens separated by dots`,
+      );
     } else {
       const previous = seen.get(id);
       if (previous !== undefined) {
@@ -287,6 +332,14 @@ export function validateRegistryFeed(input: unknown): RegistryFeedValidation {
       );
     }
     if (
+      manifestSha256 !== undefined &&
+      (typeof manifestSha256 !== "string" || !HEX64.test(manifestSha256))
+    ) {
+      errors.push(
+        `${where}.manifestSha256 must be a lowercase hex sha256 of manifest.json`,
+      );
+    }
+    if (
       apiVersion !== undefined &&
       (typeof apiVersion !== "number" || !Number.isInteger(apiVersion) || apiVersion < 1)
     ) {
@@ -297,6 +350,45 @@ export function validateRegistryFeed(input: unknown): RegistryFeedValidation {
     }
     if (author !== undefined && typeof author !== "string") {
       errors.push(`${where}.author must be a string`);
+    }
+    if (files !== undefined) {
+      if (!Array.isArray(files)) {
+        errors.push(`${where}.files must be an array of objects`);
+      } else {
+        const seenFiles = new Set<string>();
+        files.forEach((f, fi) => {
+          const fw = `${where}.files[${fi}]`;
+          if (!isPlainObject(f)) {
+            errors.push(`${fw} must be an object`);
+            return;
+          }
+          const { path: fpath, url: furl, sha256: fsha } = f;
+          if (
+            typeof fpath !== "string" ||
+            fpath.length === 0 ||
+            fpath.includes("\\") ||
+            fpath.startsWith("/") ||
+            fpath.split("/").some((s) => s === "..")
+          ) {
+            errors.push(`${fw}.path must be a safe relative forward-slash path`);
+          } else {
+            const norm = path.posix.normalize(fpath);
+            if (norm === "." || norm.toLowerCase() === "manifest.json") {
+              errors.push(`${fw}.path must not collide with '.' or 'manifest.json'`);
+            } else if (seenFiles.has(norm)) {
+              errors.push(`${fw}.path '${norm}' is duplicated`);
+            } else {
+              seenFiles.add(norm);
+            }
+          }
+          if (typeof furl !== "string" || !isHttpUrl(furl)) {
+            errors.push(`${fw}.url must be an absolute http(s) URL`);
+          }
+          if (typeof fsha !== "string" || !HEX64.test(fsha)) {
+            errors.push(`${fw}.sha256 must be a lowercase hex sha256`);
+          }
+        });
+      }
     }
     if (tags !== undefined) {
       if (
@@ -335,6 +427,34 @@ function isHttpUrl(value: string): boolean {
 /** sha256 of a UTF-8 string, lowercase hex. */
 export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+/**
+ * Helper for build/publish tooling (`spe pack`): produce a complete,
+ * integrity-stamped registry entry with both `sha256` and `manifestSha256`.
+ */
+export function createRegistryEntry(input: {
+  manifest: PluginManifest;
+  entrySource: string;
+  manifestSource: string;
+  baseUrl: string;
+  tags?: readonly string[];
+}): RegistryPluginEntry {
+  const base = input.baseUrl.endsWith("/") ? input.baseUrl : `${input.baseUrl}/`;
+  const entry: RegistryPluginEntry = {
+    id: input.manifest.id,
+    name: input.manifest.name,
+    version: input.manifest.version,
+    url: `${base}${input.manifest.entry}`,
+    manifestUrl: `${base}manifest.json`,
+    sha256: sha256Hex(input.entrySource),
+    manifestSha256: sha256Hex(input.manifestSource),
+    apiVersion: input.manifest.apiVersion ?? 1,
+  };
+  if (input.manifest.description) entry.description = input.manifest.description;
+  if (input.manifest.author) entry.author = input.manifest.author;
+  if (input.tags && input.tags.length > 0) entry.tags = [...input.tags];
+  return entry;
 }
 
 /**
@@ -484,12 +604,24 @@ export class PluginRegistry {
       };
     }
 
-    // --- fetch ---------------------------------------------------------
+    // --- fetch (concurrent) --------------------------------------------
     let entrySource: string;
     let manifestSource: string;
+    let extraContents: Array<{ file: RegistryBundleFile; content: string }> = [];
     try {
-      entrySource = await this.fetcher(entry.url);
-      manifestSource = await this.fetcher(entry.manifestUrl);
+      const [fetchedEntry, fetchedManifest, ...fetchedExtras] = await Promise.all([
+        this.fetcher(entry.url),
+        this.fetcher(entry.manifestUrl),
+        ...(entry.files ?? []).map((f) => this.fetcher(f.url)),
+      ]);
+      entrySource = fetchedEntry;
+      manifestSource = fetchedManifest;
+      if (entry.files && entry.files.length > 0) {
+        extraContents = entry.files.map((file, i) => ({
+          file,
+          content: fetchedExtras[i]!,
+        }));
+      }
     } catch (error) {
       return {
         ok: false,
@@ -503,9 +635,7 @@ export class PluginRegistry {
     }
 
     // --- verify --------------------------------------------------------
-    const actualHash = createHash("sha256")
-      .update(entrySource, "utf8")
-      .digest("hex");
+    const actualHash = sha256Hex(entrySource);
     if (actualHash !== entry.sha256) {
       return {
         ok: false,
@@ -514,6 +644,30 @@ export class PluginRegistry {
           message: `Refusing to install '${id}': sha256 of the downloaded entry is ${actualHash}, but the feed declares ${entry.sha256}`,
         },
       };
+    }
+    if (entry.manifestSha256 !== undefined) {
+      const actualManifestHash = sha256Hex(manifestSource);
+      if (actualManifestHash !== entry.manifestSha256) {
+        return {
+          ok: false,
+          error: {
+            code: "REGISTRY_HASH_MISMATCH",
+            message: `Refusing to install '${id}': sha256 of manifest.json is ${actualManifestHash}, but the feed declares ${entry.manifestSha256}`,
+          },
+        };
+      }
+    }
+    for (const extra of extraContents) {
+      const actualExtraHash = sha256Hex(extra.content);
+      if (actualExtraHash !== extra.file.sha256) {
+        return {
+          ok: false,
+          error: {
+            code: "REGISTRY_HASH_MISMATCH",
+            message: `Refusing to install '${id}': sha256 of '${extra.file.path}' is ${actualExtraHash}, but the feed declares ${extra.file.sha256}`,
+          },
+        };
+      }
     }
 
     let manifestInput: unknown;
@@ -548,25 +702,106 @@ export class PluginRegistry {
         },
       };
     }
+    if (
+      entry.apiVersion !== undefined &&
+      (manifest.apiVersion ?? 1) !== entry.apiVersion
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: "REGISTRY_MANIFEST_MISMATCH",
+          message: `Manifest for '${id}' declares apiVersion ${manifest.apiVersion ?? 1}, but the feed offers ${entry.apiVersion}`,
+        },
+      };
+    }
 
-    // --- write (atomically) -------------------------------------------
+    // --- write (atomically, rollback-safe on overwrite) ----------------
     const destination = path.join(targetDir, manifest.id);
     const staging = path.join(
       targetDir,
       `.install-${manifest.id}-${process.pid}-${Date.now()}`,
     );
+    const stagingManifest = path.resolve(staging, "manifest.json");
+    const stagingEntry = path.resolve(staging, manifest.entry);
+    const entryRel = path.relative(staging, stagingEntry);
+    if (
+      entryRel === "" ||
+      entryRel.startsWith("..") ||
+      path.isAbsolute(entryRel) ||
+      entryRel.toLowerCase() === "manifest.json"
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: "REGISTRY_MANIFEST_MISMATCH",
+          message: `Manifest for '${id}' declares unsafe or colliding entry '${manifest.entry}'`,
+        },
+      };
+    }
+    const extraTargets: Array<{ target: string; content: string }> = [];
+    for (const extra of extraContents) {
+      const target = path.resolve(staging, extra.file.path);
+      const rel = path.relative(staging, target);
+      if (
+        rel === "" ||
+        rel.startsWith("..") ||
+        path.isAbsolute(rel) ||
+        rel.toLowerCase() === "manifest.json" ||
+        rel.toLowerCase() === entryRel.toLowerCase()
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: "REGISTRY_MANIFEST_MISMATCH",
+            message: `Bundle file '${extra.file.path}' is unsafe or collides with manifest/entry`,
+          },
+        };
+      }
+      extraTargets.push({ target, content: extra.content });
+    }
+
+    let backup: string | null = null;
     try {
       await mkdir(targetDir, { recursive: true });
-      await mkdir(path.dirname(path.join(staging, manifest.entry)), {
+      await mkdir(path.dirname(stagingEntry), {
         recursive: true,
       });
-      await writeFile(path.join(staging, "manifest.json"), manifestSource, "utf8");
-      await writeFile(path.join(staging, manifest.entry), entrySource, "utf8");
+      await writeFile(stagingManifest, manifestSource, "utf8");
+      await writeFile(stagingEntry, entrySource, "utf8");
+      for (const extra of extraTargets) {
+        await mkdir(path.dirname(extra.target), { recursive: true });
+        await writeFile(extra.target, extra.content, "utf8");
+      }
 
       if (options.overwrite) {
-        await rm(destination, { recursive: true, force: true });
+        // Move the previous install aside instead of deleting it before
+        // rename() succeeds, so a failed overwrite can roll back.
+        const candidateBackup = path.join(
+          targetDir,
+          `.backup-${manifest.id}-${process.pid}-${Date.now()}`,
+        );
+        try {
+          await rename(destination, candidateBackup);
+          backup = candidateBackup;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw err;
+          }
+        }
       }
-      await rename(staging, destination);
+      try {
+        await rename(staging, destination);
+      } catch (err) {
+        if (backup !== null) {
+          await rename(backup, destination).catch(() => {});
+          backup = null;
+        }
+        throw err;
+      }
+      if (backup !== null) {
+        await rm(backup, { recursive: true, force: true }).catch(() => {});
+        backup = null;
+      }
     } catch (error) {
       await rm(staging, { recursive: true, force: true }).catch(() => {});
       return {
@@ -593,6 +828,98 @@ export class PluginRegistry {
         sha256: actualHash,
       },
     };
+  }
+
+  /**
+   * Fetch and verify a signed/hashed mirror-domain delta JSON so dead
+   * domains can rotate rapidly without republishing plugin JS.
+   */
+  async fetchMirrorDelta(
+    url: string,
+    expectedSha256: string,
+  ): Promise<
+    { ok: true; deltas: MirrorDelta[] } | { ok: false; error: RegistryError }
+  > {
+    if (!HEX64.test(expectedSha256)) {
+      return {
+        ok: false,
+        error: {
+          code: "REGISTRY_INVALID_FEED",
+          message: "expectedSha256 must be a lowercase 64-character hex sha256",
+        },
+      };
+    }
+    let body: string;
+    try {
+      body = await this.fetcher(url);
+    } catch (error) {
+      return {
+        ok: false,
+        error: {
+          code: "REGISTRY_FETCH_FAILED",
+          message: `Could not fetch mirror delta '${url}': ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        },
+      };
+    }
+    const actual = sha256Hex(body);
+    if (actual !== expectedSha256) {
+      return {
+        ok: false,
+        error: {
+          code: "REGISTRY_HASH_MISMATCH",
+          message: `Mirror delta sha256 mismatch: expected ${expectedSha256}, got ${actual}`,
+        },
+      };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: "REGISTRY_INVALID_FEED",
+          message: "Mirror delta payload is not valid JSON",
+        },
+      };
+    }
+    if (!Array.isArray(parsed)) {
+      return {
+        ok: false,
+        error: {
+          code: "REGISTRY_INVALID_FEED",
+          message: "Mirror delta payload must be a JSON array",
+        },
+      };
+    }
+    const deltas: MirrorDelta[] = [];
+    for (const item of parsed) {
+      if (
+        !isPlainObject(item) ||
+        typeof item.pluginId !== "string" ||
+        !REGISTRY_ID_PATTERN.test(item.pluginId) ||
+        !Array.isArray(item.mirrors) ||
+        item.mirrors.some(
+          (m) => typeof m !== "string" || normalizeDomainPattern(m) === null,
+        )
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: "REGISTRY_INVALID_FEED",
+            message: "Mirror delta entry must contain valid pluginId and domain mirrors[]",
+          },
+        };
+      }
+      deltas.push({
+        pluginId: item.pluginId,
+        mirrors: item.mirrors as string[],
+        ...(typeof item.updatedAt === "string" ? { updatedAt: item.updatedAt } : {}),
+      });
+    }
+    return { ok: true, deltas };
   }
 
   /**

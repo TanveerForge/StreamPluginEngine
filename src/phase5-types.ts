@@ -138,4 +138,23 @@ export interface PluginHtml2 {
     innerHTML: string;
     outerHTML: string;
   };
+  /**
+   * Select the FIRST element matching a CSS selector inside a document
+   * or element handle. Returns `null` when nothing matches. Stops at
+   * the first match without allocating a handle array.
+   */
+  selectOne(documentHandle: number, selector: string): number | null;
+  /**
+   * Extract info for many element handles in ONE boundary crossing.
+   * When `fields` is provided (e.g. `["text", "href"]`), unrequested
+   * expensive fields (`innerHTML`, `outerHTML`) are skipped entirely.
+   */
+  extractMany(
+    elementHandles: readonly number[],
+    fields?: readonly string[],
+  ): Array<Record<string, unknown>>;
+  /** Normalized descendant text of an element handle (skips serialization). */
+  text(elementHandle: number): string;
+  /** Read a single attribute value from an element handle (or `undefined`). */
+  attr(elementHandle: number, name: string): string | undefined;
 }

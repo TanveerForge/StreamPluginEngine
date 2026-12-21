@@ -33,10 +33,10 @@ import {
   Element as DomElement,
   Text as DomText,
 } from "domhandler";
-import type { ChildNode, NodeWithChildren, ParentNode } from "domhandler";
+import type { AnyNode, ChildNode, NodeWithChildren, ParentNode } from "domhandler";
 import { getText } from "domutils";
 import { render as serializeNode } from "dom-serializer";
-import { selectAll } from "css-select";
+import { compile, selectAll, selectOne } from "css-select";
 
 // ---------------------------------------------------------------------------
 // Limits
@@ -167,6 +167,24 @@ export interface HtmlElement {
   attributes: Record<string, string>;
   children: HtmlNode[];
 }
+/** Allowed field names for selective `extract` / `extractMany` projection. */
+export const HTML_EXTRACT_FIELDS = [
+  "tagName",
+  "text",
+  "attributes",
+  "href",
+  "src",
+  "class",
+  "id",
+  "data",
+  "innerHTML",
+  "outerHTML",
+] as const;
+
+export type HtmlExtractField = (typeof HTML_EXTRACT_FIELDS)[number];
+
+const HTML_EXTRACT_FIELD_SET: ReadonlySet<string> = new Set(HTML_EXTRACT_FIELDS);
+
 export interface HtmlElementInfo {
   tagName: string;
   /** Normalized (whitespace-collapsed, trimmed) descendant text. */
@@ -187,17 +205,14 @@ export interface HtmlElementInfo {
 // ---------------------------------------------------------------------------
 
 /**
- * Parse an HTML string into the guest-visible tree.
- *
- * Uses htmlparser2 (mature, permissive, browser-like error recovery).
- * The node count is bounded DURING parsing via the counting handlers:
- * a pathological document aborts as soon as the limit is exceeded
- * instead of being fully materialized.
+ * Shared bounded HTML parse producing a live domhandler Document with
+ * parent/prev/next links already wired. Used directly by the v2 handle
+ * API (zero tree cloning/rebuilding) and converted to JSON for v1.
  */
-export function parseHtml(
+function parseToDom(
   source: string,
   options?: { readonly maxDepth?: number },
-): HtmlDocument {
+): DomDocument {
   const dom = new DomHandler();
   // `maxDepth` is opt-in and only the legacy v1 delivery path sets it; the
   // handle-based API must keep parsing to the full node budget.
@@ -262,7 +277,31 @@ export function parseHtml(
   parser.write(source);
   parser.end();
 
-  return domToTree(dom.root);
+  return dom.root;
+}
+
+/**
+ * Parse an HTML string into a host-owned domhandler Document for the
+ * apiVersion-2 handle API. Avoids cloning to plain JSON and re-validating
+ * /rebuilding the DOM on every subsequent select() and extract() call.
+ */
+export function parseHtmlDom(source: string): DomDocument {
+  return parseToDom(source);
+}
+
+/**
+ * Parse an HTML string into the guest-visible tree.
+ *
+ * Uses htmlparser2 (mature, permissive, browser-like error recovery).
+ * The node count is bounded DURING parsing via the counting handlers:
+ * a pathological document aborts as soon as the limit is exceeded
+ * instead of being fully materialized.
+ */
+export function parseHtml(
+  source: string,
+  options?: { readonly maxDepth?: number },
+): HtmlDocument {
+  return domToTree(parseToDom(source, options));
 }
 
 /**
@@ -428,6 +467,178 @@ function validateDocumentOrElement(root: unknown): HtmlDocument | HtmlElement {
 // Selecting (css-select on a rebuilt domhandler tree)
 // ---------------------------------------------------------------------------
 
+/** Bounded compiled-selector cache (shared across calls, never unbounded). */
+const MAX_CACHED_SELECTORS = 128;
+const RELATIVE_SELECTOR_RE = /^\s*[>+~]|,\s*[>+~]|:scope\b/i;
+type CompiledDomSelector = ReturnType<typeof compile<AnyNode, DomElement>>;
+const SELECTOR_CACHE = new Map<string, CompiledDomSelector>();
+
+function getCompiledSelector(selector: string): string | CompiledDomSelector {
+  if (RELATIVE_SELECTOR_RE.test(selector)) {
+    return selector;
+  }
+  const cached = SELECTOR_CACHE.get(selector);
+  if (cached !== undefined) {
+    // Refresh LRU position.
+    SELECTOR_CACHE.delete(selector);
+    SELECTOR_CACHE.set(selector, cached);
+    return cached;
+  }
+  const compiled = compile<AnyNode, DomElement>(selector);
+  if (SELECTOR_CACHE.size >= MAX_CACHED_SELECTORS) {
+    const oldest = SELECTOR_CACHE.keys().next().value;
+    if (oldest !== undefined) SELECTOR_CACHE.delete(oldest);
+  }
+  SELECTOR_CACHE.set(selector, compiled);
+  return compiled;
+}
+
+/**
+ * Select elements directly against a host-owned domhandler Document or
+ * Element (apiVersion-2 handle API). Skips validation and DOM rebuilding
+ * because only host-created nodes ever enter the handle table.
+ */
+export function selectHtmlDom(
+  domRoot: DomDocument | DomElement,
+  selector: string,
+): DomElement[] {
+  if (typeof selector !== "string" || selector.trim() === "") {
+    throw new Phase5Error(
+      "HTML_INVALID_SELECTOR",
+      "html.select() requires a non-empty selector string",
+    );
+  }
+  let matches: DomElement[];
+  try {
+    const query = getCompiledSelector(selector);
+    matches = selectAll<AnyNode, DomElement>(query, domRoot);
+  } catch (error) {
+    throw new Phase5Error(
+      "HTML_SELECT_ERROR",
+      `Invalid selector: ${errorMessage(error)}`,
+    );
+  }
+  if (matches.length > PHASE5_LIMITS.maxSelectResults) {
+    throw new Phase5Error(
+      "HTML_TOO_MANY_RESULTS",
+      `Selector matched ${matches.length} elements; the maximum is ${PHASE5_LIMITS.maxSelectResults}`,
+    );
+  }
+  return matches;
+}
+
+/**
+ * Select the FIRST element matching a CSS selector directly against a
+ * host-owned domhandler Document or Element (apiVersion-2 handle API).
+ * Stops traversal at the first match and allocates no result array.
+ */
+export function selectOneHtmlDom(
+  domRoot: DomDocument | DomElement,
+  selector: string,
+): DomElement | null {
+  if (typeof selector !== "string" || selector.trim() === "") {
+    throw new Phase5Error(
+      "HTML_INVALID_SELECTOR",
+      "html.selectOne() requires a non-empty selector string",
+    );
+  }
+  try {
+    const query = getCompiledSelector(selector);
+    return selectOne<AnyNode, DomElement>(query, domRoot) ?? null;
+  } catch (error) {
+    throw new Phase5Error(
+      "HTML_SELECT_ERROR",
+      `Invalid selector: ${errorMessage(error)}`,
+    );
+  }
+}
+
+/** Normalized descendant text of a host-owned DOM element (no HTML serialization). */
+export function extractTextDom(el: DomElement): string {
+  return normalizeWhitespace(getText(el));
+}
+
+/** Read one attribute from a host-owned DOM element (no object cloning). */
+export function extractAttrDom(
+  el: DomElement,
+  name: string,
+): string | undefined {
+  if (typeof name !== "string" || name.length === 0) return undefined;
+  return el.attribs[name.toLowerCase()] ?? el.attribs[name];
+}
+
+/**
+ * Extract element info directly from a host-owned domhandler Element
+ * (apiVersion-2 handle API). Zero tree cloning or re-validation.
+ *
+ * When `fields` is supplied, only the requested fields are computed —
+ * omitting `innerHTML`/`outerHTML` skips `dom-serializer` completely.
+ */
+export function extractHtmlDom(el: DomElement): HtmlElementInfo;
+export function extractHtmlDom(
+  el: DomElement,
+  fields: readonly string[],
+): Partial<HtmlElementInfo>;
+export function extractHtmlDom(
+  el: DomElement,
+  fields?: readonly string[],
+): HtmlElementInfo | Partial<HtmlElementInfo> {
+  if (fields === undefined) {
+    return toInfoDom(el);
+  }
+  const out: Partial<HtmlElementInfo> = {};
+  for (let i = 0; i < fields.length; i += 1) {
+    const field = fields[i];
+    if (field === undefined || !HTML_EXTRACT_FIELD_SET.has(field)) continue;
+    switch (field as HtmlExtractField) {
+      case "tagName":
+        out.tagName = el.name;
+        break;
+      case "text":
+        out.text = normalizeWhitespace(getText(el));
+        break;
+      case "attributes":
+        out.attributes = { ...el.attribs };
+        break;
+      case "href":
+        out.href = el.attribs.href;
+        break;
+      case "src":
+        out.src = el.attribs.src;
+        break;
+      case "class":
+        out.class = el.attribs.class;
+        break;
+      case "id":
+        out.id = el.attribs.id;
+        break;
+      case "data": {
+        const data: Record<string, string> = {};
+        for (const key of Object.keys(el.attribs)) {
+          const value = el.attribs[key];
+          if (value !== undefined && key.startsWith("data-")) {
+            data[key.slice(5)] = value;
+          }
+        }
+        out.data = data;
+        break;
+      }
+      case "innerHTML": {
+        let html = "";
+        for (let c = 0; c < el.children.length; c += 1) {
+          html += serializeNode(el.children[c]!);
+        }
+        out.innerHTML = html;
+        break;
+      }
+      case "outerHTML":
+        out.outerHTML = serializeNode(el);
+        break;
+    }
+  }
+  return out;
+}
+
 /**
  * Wire parent/prev/next sibling pointers on a rebuilt parent node.
  * css-select resolves descendant combinator matching by walking these
@@ -535,7 +746,7 @@ export function selectHtml(root: unknown, selector: string): HtmlElement[] {
   }
   const docRoot = validateDocumentOrElement(root);
 
-  let domRoot: NodeWithChildren;
+  let domRoot: DomDocument | DomElement;
   if (docRoot.type === "document") {
     const docNode = new DomDocument([]);
     for (const child of docRoot.children) {
@@ -545,13 +756,14 @@ export function selectHtml(root: unknown, selector: string): HtmlElement[] {
     domRoot = docNode;
   } else {
     // validateDocumentOrElement guarantees an element here, which
-    // domFromJson rebuilds as a DomElement (a NodeWithChildren).
-    domRoot = domFromJson(docRoot) as NodeWithChildren;
+    // domFromJson rebuilds as a DomElement.
+    domRoot = domFromJson(docRoot) as DomElement;
   }
 
   let matches: DomElement[];
   try {
-    matches = selectAll(selector, domRoot) as unknown as DomElement[];
+    const query = getCompiledSelector(selector);
+    matches = selectAll<AnyNode, DomElement>(query, domRoot);
   } catch (error) {
     throw new Phase5Error(
       "HTML_SELECT_ERROR",

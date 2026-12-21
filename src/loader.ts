@@ -1,4 +1,4 @@
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { validateManifest } from "./manifest.js";
@@ -93,6 +93,32 @@ export class PluginLoader {
         manifest,
         status: "failed",
         errors: [`Entry file not found: ${manifest.entry}`],
+      };
+    }
+
+    // Resolve symlinks on both paths so a symlink inside the plugin
+    // directory cannot point outside it.
+    const realDir = await realpath(pluginDir).catch(() => null);
+    const realEntry = await realpath(entryPath).catch(() => null);
+    if (!realDir || !realEntry) {
+      return {
+        pluginPath: pluginDir,
+        manifest,
+        status: "failed",
+        errors: [`Cannot resolve entry file: ${manifest.entry}`],
+      };
+    }
+    const realRelative = path.relative(realDir, realEntry);
+    if (
+      realRelative === "" ||
+      realRelative.startsWith("..") ||
+      path.isAbsolute(realRelative)
+    ) {
+      return {
+        pluginPath: pluginDir,
+        manifest,
+        status: "failed",
+        errors: [`Entry path escapes the plugin directory: '${manifest.entry}'`],
       };
     }
 

@@ -1,0 +1,49 @@
+[
+  {
+    "name": "valid minimal manifest",
+    "input": { "id": "demo.source", "name": "Demo", "version": "1.0.0", "entry": "plugin.js" },
+    "ok": true
+  },
+  {
+    "name": "valid v2 manifest with mirrors and providers",
+    "input": {
+      "id": "demo.multi",
+      "name": "Demo Multi",
+      "version": "1.2.3",
+      "entry": "plugin.js",
+      "apiVersion": 2,
+      "domains": ["example.com"],
+      "mirrors": ["mirror.example.com"],
+      "providers": [
+        { "id": "feed.one", "name": "Feed One", "baseUrl": "one.example.com" }
+      ]
+    },
+    "ok": true
+  },
+  {
+    "name": "reject entry colliding with manifest.json",
+    "input": { "id": "bad.coll", "name": "Bad", "version": "1.0.0", "entry": "Manifest.JSON" },
+    "ok": false
+  },
+  {
+    "name": "reject dot entry",
+    "input": { "id": "bad.dot", "name": "Bad", "version": "1.0.0", "entry": "./" },
+    "ok": false
+  },
+  {
+    "name": "reject malformed domain pattern",
+    "input": { "id": "bad.dom", "name": "Bad", "version": "1.0.0", "entry": "plugin.js", "domains": ["not a host/path"] },
+    "ok": false
+  },
+  {
+    "name": "reject duplicate select setting options",
+    "input": {
+      "id": "bad.opt",
+      "name": "Bad",
+      "version": "1.0.0",
+      "entry": "plugin.js",
+      "settings": [{ "key": "q", "type": "select", "options": ["hd", "hd"], "default": "hd" }]
+    },
+    "ok": false
+  }
+]

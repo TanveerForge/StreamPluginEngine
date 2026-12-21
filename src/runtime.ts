@@ -38,10 +38,14 @@
  * The runtime never executes plugin code on the host: no eval(), no
  * new Function(), no node:vm.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
+import type {
+  Document as DomDocument,
+  Element as DomElement,
+} from "domhandler";
 import { getQuickJS, shouldInterruptAfterDeadline } from "quickjs-emscripten";
 import { createPluginStore, findSetting } from "./store.js";
 import type { PluginStore, StoreBackend } from "./store.js";
@@ -60,19 +64,23 @@ import {
   PHASE5_JSON_GUEST_SOURCE,
   PHASE5_LIMITS,
   Phase5Error,
+  extractAttrDom,
   extractHtml,
+  extractHtmlDom,
+  extractTextDom,
   isStackExhaustion,
   parseHtml,
+  parseHtmlDom,
   selectHtml,
+  selectHtmlDom,
+  selectOneHtmlDom,
 } from "./phase5.js";
+import type { Phase5ErrorCode } from "./phase5.js";
 import type {
-  HtmlDocument,
-  HtmlElement,
-  Phase5ErrorCode,
-} from "./phase5.js";
-import type {
+  ExecutionTrace,
   LoadedPlugin,
   Plugin,
+  PluginExecuteOptions,
   PluginLoadResult,
   PluginPermissions,
   PluginRuntimeError,
@@ -171,22 +179,23 @@ class RuntimeFailure extends Error {
 /**
  * Host-side handle table backing the apiVersion-2 HTML capability.
  *
- * Documents and elements are stored as ordinary JSON data and addressed
+ * Documents and elements are stored as live host-side domhandler nodes
+ * (never converted to JSON or rebuilt on select/extract) and addressed
  * by integer handles. Nothing here is guest-visible except the numbers,
  * so the guest can neither inspect host structures nor smuggle a forged
  * document object into the selector engine.
  */
 interface HtmlHandleTable {
   next: number;
-  documents: Map<number, HtmlDocument>;
-  elements: Map<number, HtmlElement>;
+  documents: Map<number, DomDocument>;
+  elements: Map<number, DomElement>;
   /** Live handle count (documents + elements). */
   size(): number;
 }
 
 function createHtmlHandleTable(): HtmlHandleTable {
-  const documents = new Map<number, HtmlDocument>();
-  const elements = new Map<number, HtmlElement>();
+  const documents = new Map<number, DomDocument>();
+  const elements = new Map<number, DomElement>();
   return {
     next: 1,
     documents,
@@ -206,6 +215,94 @@ interface ActiveOperation {
   tracked: Disposable[];
   /** Aborts the operation's host-side HTTP requests. */
   abort: AbortController;
+}
+
+/** Static guest helper detecting nested functions before store.set(). */
+const GUEST_HAS_FUNCTION_SOURCE = `(function (value) {
+  const seen = new Set();
+  const stack = [{ v: value, d: 0 }];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    const v = cur.v;
+    const t = typeof v;
+    if (t === "function") return true;
+    if (t !== "object" || v === null || cur.d > 16) continue;
+    if (seen.has(v)) continue;
+    seen.add(v);
+    if (seen.size > 1024) return false;
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i++) stack.push({ v: v[i], d: cur.d + 1 });
+    } else {
+      const keys = Object.keys(v);
+      for (let i = 0; i < keys.length; i++) stack.push({ v: v[keys[i]], d: cur.d + 1 });
+    }
+  }
+  return false;
+})`;
+
+/**
+ * Static guest wrapper adding a per-call read cache in front of the
+ * synchronous host `context.store` bridge. Primitives return directly
+ * from a guest `Map`; objects/arrays are JSON-cloned so caller mutation
+ * never poisons the cache. Any successful `set` or `delete` invalidates
+ * that key immediately.
+ */
+const GUEST_STORE_CACHE_WRAPPER_SOURCE = `(function (host) {
+  const cache = new Map();
+  const MISS = Symbol("miss");
+  return {
+    get: function get(key, fallback) {
+      if (typeof key !== "string") return fallback;
+      if (cache.has(key)) {
+        const entry = cache.get(key);
+        if (entry === MISS) return fallback;
+        return entry.kind === "json" ? JSON.parse(entry.val) : entry.val;
+      }
+      const val = host.get(key);
+      if (val === undefined) {
+        cache.set(key, MISS);
+        return fallback;
+      }
+      if (val !== null && typeof val === "object") {
+        cache.set(key, { kind: "json", val: JSON.stringify(val) });
+        return val;
+      }
+      cache.set(key, { kind: "prim", val: val });
+      return val;
+    },
+    set: function set(key, value) {
+      const res = host.set(key, value);
+      if (res === true && typeof key === "string") {
+        cache.delete(key);
+      }
+      return res;
+    },
+    delete: function del(key) {
+      if (typeof key === "string") cache.delete(key);
+      return host.delete(key);
+    },
+    has: function has(key) {
+      if (typeof key === "string" && cache.has(key)) {
+        return cache.get(key) !== MISS;
+      }
+      return host.has(key);
+    },
+    keys: function keys() { return host.keys(); },
+    all: function all() { return host.all(); },
+  };
+})`;
+
+function createEmptyTrace(): ExecutionTrace {
+  return {
+    durationMs: 0,
+    httpRequests: 0,
+    httpBytes: 0,
+    httpTimeMs: 0,
+    blockedDomains: 0,
+    htmlParses: 0,
+    htmlSelects: 0,
+    htmlExtracts: 0,
+  };
 }
 
 /**
@@ -297,6 +394,18 @@ class LoadedPluginHandle implements LoadedPlugin {
    */
   readonly store: PluginStore;
 
+  /** Cached reference to guest `JSON.parse`, avoiding `evalCode` per value. */
+  readonly jsonParseFn: QuickJSHandle;
+  /** Cached `JSON.stringify(manifest)` computed once at load time. */
+  readonly manifestJson: string;
+  /** Cached frozen `context.json` object (evaluated once at load time). */
+  readonly guestJsonObject: QuickJSHandle | null;
+  /** Cached guest function checking objects/arrays for nested functions. */
+  readonly guestHasFn: QuickJSHandle | null;
+  /** Cached guest factory wrapping `context.store` with a per-call read cache. */
+  readonly guestStoreWrapperFn: QuickJSHandle | null;
+  /** Active trace collector when `{ trace: true }` is passed to `execute()`. */
+  activeTrace: ExecutionTrace | null = null;
   /** The plugin contract revision this plugin declared (1 when absent). */
   get apiVersion(): number {
     return this.manifest.apiVersion ?? 1;
@@ -311,6 +420,10 @@ class LoadedPluginHandle implements LoadedPlugin {
     permissions: ResolvedPluginPermissions,
     allowedDomains: readonly string[],
     storeBackend: StoreBackend,
+    jsonParseFn: QuickJSHandle,
+    guestJsonObject: QuickJSHandle | null,
+    guestHasFn: QuickJSHandle | null,
+    guestStoreWrapperFn: QuickJSHandle | null,
   ) {
     this.pluginId = manifest.id;
     this.manifest = manifest;
@@ -321,6 +434,11 @@ class LoadedPluginHandle implements LoadedPlugin {
     this.permissions = permissions;
     this.allowedDomains = allowedDomains;
     this.store = createPluginStore(manifest.id, storeBackend, manifest);
+    this.jsonParseFn = jsonParseFn;
+    this.manifestJson = JSON.stringify(manifest);
+    this.guestJsonObject = guestJsonObject;
+    this.guestHasFn = guestHasFn;
+    this.guestStoreWrapperFn = guestStoreWrapperFn;
   }
 
   dispose(): void {
@@ -361,6 +479,18 @@ class LoadedPluginHandle implements LoadedPlugin {
     }
     this.activeOperations.clear();
 
+    if (this.guestStoreWrapperFn && this.guestStoreWrapperFn.alive) {
+      this.guestStoreWrapperFn.dispose();
+    }
+    if (this.guestHasFn && this.guestHasFn.alive) {
+      this.guestHasFn.dispose();
+    }
+    if (this.guestJsonObject && this.guestJsonObject.alive) {
+      this.guestJsonObject.dispose();
+    }
+    if (this.jsonParseFn.alive) {
+      this.jsonParseFn.dispose();
+    }
     for (const fn of this.capabilityFns.values()) {
       fn.dispose();
     }
@@ -403,6 +533,8 @@ export class PluginRuntime {
       limits: options.http?.limits,
       network: options.http?.network,
       resolver: options.http?.resolver,
+      dnsCacheTtlMs: options.http?.dnsCacheTtlMs,
+      cache: options.http?.cache,
     });
     this.permissions = resolvePermissions(options.permissions, DEFAULT_PERMISSIONS);
     this.perPluginPermissions = options.perPluginPermissions ?? {};
@@ -442,13 +574,20 @@ export class PluginRuntime {
     if (!this.enforceManifestDomains) {
       return [];
     }
-    // `mirrors` are alternate hosts for the SAME plugin, so they join
-    // the allowlist. They can never widen a plugin's reach beyond hosts
-    // it declared in its own manifest, and the host's enforcement switch
-    // covers both lists equally.
+    // `mirrors` and `providers[].baseUrl/mirrors` are alternate hosts for
+    // the SAME plugin, so they join the allowlist. They can never widen a
+    // plugin's reach beyond hosts it declared in its own manifest.
+    const providerHosts: string[] = [];
+    if (manifest.providers) {
+      for (const provider of manifest.providers) {
+        if (provider.baseUrl) providerHosts.push(provider.baseUrl);
+        if (provider.mirrors) providerHosts.push(...provider.mirrors);
+      }
+    }
     const declared = [
       ...(manifest.domains ?? []),
       ...(manifest.mirrors ?? []),
+      ...providerHosts,
     ].filter((domain) => domain.trim().length > 0);
     return [...new Set([...declared, ...hostExtras])];
   }
@@ -544,7 +683,7 @@ export class PluginRuntime {
 
       if (
         context.typeof(exportsHandle) !== "object" ||
-        context.dump(exportsHandle) === null
+        context.sameValue(exportsHandle, context.null)
       ) {
         throw new RuntimeFailure(
           "PLUGIN_EXPORT_ERROR",
@@ -564,7 +703,7 @@ export class PluginRuntime {
       }
       if (
         context.typeof(pluginExport) !== "object" ||
-        context.dump(pluginExport) === null
+        context.sameValue(pluginExport, context.null)
       ) {
         throw new RuntimeFailure(
           "PLUGIN_EXPORT_ERROR",
@@ -608,15 +747,66 @@ export class PluginRuntime {
         );
       }
 
+      const resolvedPermissions = this.permissionsFor(manifest.id);
+      // Cache guest `JSON.parse` once so host→guest object/JSON transfers
+      // skip JS syntax compilation (`evalCode`). Ownership transfers to `handle`.
+      const jsonGlobal = track(context.getProp(context.global, "JSON"), tracked);
+      const jsonParseFn = context.getProp(jsonGlobal, "parse");
+      // Evaluate `context.json` once per plugin (frozen so calls stay
+      // isolated) instead of compiling it on every capability invocation.
+      let guestJsonObject: QuickJSHandle | null = null;
+      let guestHasFn: QuickJSHandle | null = null;
+      let guestStoreWrapperFn: QuickJSHandle | null = null;
+      const disposePendingHandles = (): void => {
+        if (guestStoreWrapperFn?.alive) guestStoreWrapperFn.dispose();
+        if (guestHasFn?.alive) guestHasFn.dispose();
+        if (guestJsonObject?.alive) guestJsonObject.dispose();
+        for (const fn of capabilityFns.values()) {
+          if (fn.alive) fn.dispose();
+        }
+        if (jsonParseFn.alive) jsonParseFn.dispose();
+      };
+      try {
+        if (resolvedPermissions.json) {
+          const jsonEvalResult = context.evalCode(
+            `Object.freeze(${PHASE5_JSON_GUEST_SOURCE})`,
+            "phase5-json",
+            { type: "global" },
+          );
+          guestJsonObject = context.unwrapResult(jsonEvalResult);
+        }
+        if (resolvedPermissions.store) {
+          const hasFnEval = context.evalCode(
+            GUEST_HAS_FUNCTION_SOURCE,
+            "store-fn-check",
+            { type: "global" },
+          );
+          guestHasFn = context.unwrapResult(hasFnEval);
+          const wrapperEval = context.evalCode(
+            GUEST_STORE_CACHE_WRAPPER_SOURCE,
+            "store-cache-wrapper",
+            { type: "global" },
+          );
+          guestStoreWrapperFn = context.unwrapResult(wrapperEval);
+        }
+      } catch (error) {
+        disposePendingHandles();
+        throw this.classify(error, "PLUGIN_LOAD_ERROR");
+      }
+
       handle = new LoadedPluginHandle(
         manifest,
         capabilities,
         runtime,
         context,
         capabilityFns,
-        this.permissionsFor(manifest.id),
+        resolvedPermissions,
         this.allowedDomainsFor(manifest),
         this.storeBackend,
+        jsonParseFn,
+        guestJsonObject,
+        guestHasFn,
+        guestStoreWrapperFn,
       );
       // Seed context.store from the host backend before the plugin is
       // reachable. A backend failure is NOT a load failure: the plugin
@@ -656,6 +846,7 @@ export class PluginRuntime {
     plugin: LoadedPlugin,
     operation: string,
     args: readonly unknown[] = [],
+    options?: PluginExecuteOptions,
   ): Promise<PluginExecutionResult> {
     const started = performance.now();
     const executionTimeMs = () => performance.now() - started;
@@ -675,6 +866,13 @@ export class PluginRuntime {
       });
     }
 
+    if (options?.signal?.aborted) {
+      return fail({
+        type: "PLUGIN_RUNTIME_ERROR",
+        message: "Plugin operation was aborted before it started",
+      });
+    }
+
     const fn = handle.capabilityFns.get(operation);
     if (!fn) {
       return fail({
@@ -691,8 +889,8 @@ export class PluginRuntime {
     // it reports the latency the caller actually experienced.
     const previous = handle.queue;
     const current = previous.then(
-      () => this.runOperation(handle, fn, args, executionTimeMs),
-      () => this.runOperation(handle, fn, args, executionTimeMs),
+      () => this.runOperation(handle, fn, args, executionTimeMs, options),
+      () => this.runOperation(handle, fn, args, executionTimeMs, options),
     );
     // The queue tail must never reject, otherwise every later operation
     // would inherit a rejected predecessor.
@@ -713,17 +911,31 @@ export class PluginRuntime {
     fn: QuickJSHandle,
     args: readonly unknown[],
     executionTimeMs: () => number,
+    options?: PluginExecuteOptions,
   ): Promise<PluginExecutionResult> {
-    const fail = (error: PluginRuntimeError): PluginExecutionResult => ({
-      success: false,
-      error,
-      executionTimeMs: executionTimeMs(),
-    });
+    const trace = options?.trace ? createEmptyTrace() : null;
+    const finalize = (res: PluginExecutionResult): PluginExecutionResult => {
+      if (!trace) return res;
+      trace.durationMs = res.executionTimeMs;
+      return { ...res, trace };
+    };
+    const fail = (error: PluginRuntimeError): PluginExecutionResult =>
+      finalize({
+        success: false,
+        error,
+        executionTimeMs: executionTimeMs(),
+      });
 
     if (handle.disposed) {
       return fail({
         type: "PLUGIN_RUNTIME_ERROR",
         message: `Plugin '${handle.pluginId}' was disposed before this operation ran`,
+      });
+    }
+    if (options?.signal?.aborted) {
+      return fail({
+        type: "PLUGIN_RUNTIME_ERROR",
+        message: "Plugin operation was aborted before it started",
       });
     }
 
@@ -737,9 +949,16 @@ export class PluginRuntime {
       shouldInterruptAfterDeadline(Date.now() + this.timeoutMs),
     );
     // Cancels this operation's host HTTP requests when the operation
-    // ends (success, error, or deadline) so nothing runs uncontrolled.
+    // ends (success, error, deadline, or external AbortSignal).
     const opAbort = new AbortController();
+    const onExternalAbort = () => {
+      opAbort.abort(new Error("operation aborted by caller"));
+    };
+    if (options?.signal) {
+      options.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
     handle.inFlightHttp.add(opAbort);
+    handle.activeTrace = trace;
     // Registering the operation lets dispose() release these handles
     // before freeing the context/runtime (see LoadedPluginHandle.dispose).
     const operation: ActiveOperation = { tracked, abort: opAbort };
@@ -747,7 +966,7 @@ export class PluginRuntime {
     try {
       const callArgs: QuickJSHandle[] = [];
       for (const arg of args) {
-        callArgs.push(this.jsonToHandle(context, arg, tracked));
+        callArgs.push(this.jsonToHandle(context, arg, tracked, handle.jsonParseFn));
       }
       const contextObject = this.buildPluginContext(context, handle, tracked, opAbort);
       callArgs.push(contextObject);
@@ -784,11 +1003,11 @@ export class PluginRuntime {
           message: `Plugin '${handle.pluginId}' was disposed during this operation`,
         });
       }
-      return {
+      return finalize({
         success: true,
         value: context.dump(settled),
         executionTimeMs: executionTimeMs(),
-      };
+      });
     } catch (error) {
       // The guest environment went away underneath this operation. That is
       // a normal outcome of a concurrent dispose(), not a host failure.
@@ -804,7 +1023,11 @@ export class PluginRuntime {
       }
       return fail(this.toRuntimeError(error, "PLUGIN_RUNTIME_ERROR"));
     } finally {
+      handle.activeTrace = null;
       handle.activeOperations.delete(operation);
+      if (options?.signal) {
+        options.signal.removeEventListener("abort", onExternalAbort);
+      }
       // Persist context.store ONCE per capability call, and only if the
       // plugin actually wrote something. A backend failure never fails
       // the operation (the plugin's work already succeeded); it is
@@ -854,11 +1077,12 @@ export class PluginRuntime {
     return true;
   }
 
-  /** Dispose every loaded plugin. Safe to call multiple times. */
+  /** Dispose every loaded plugin and close pooled HTTP sockets. Safe to call multiple times. */
   shutdown(): void {
     for (const handle of [...this.loaded]) {
       this.dispose(handle);
     }
+    this.httpClient.destroy();
   }
 
   // ------------------------------------------------------------------
@@ -998,14 +1222,36 @@ export class PluginRuntime {
     });
   }
 
-  /** Convert a host JSON value into a guest value (JSON literal eval). */
+  /**
+   * Convert a host JSON value into a guest handle.
+   *
+   * Primitives go straight through QuickJS C constructors (zero
+   * JSON.stringify, zero evalCode). Objects/arrays serialize once and
+   * invoke the cached guest `JSON.parse` (skipping JS syntax parsing).
+   */
   private jsonToHandle(
     context: QuickJSContext,
     value: unknown,
     tracked: Disposable[],
+    jsonParseFn?: QuickJSHandle,
   ): QuickJSHandle {
     if (value === undefined) {
       return context.undefined;
+    }
+    if (value === null) {
+      return context.null;
+    }
+    const kind = typeof value;
+    if (kind === "boolean") {
+      return value ? context.true : context.false;
+    }
+    if (kind === "number") {
+      return Number.isFinite(value as number)
+        ? track(context.newNumber(value as number), tracked)
+        : context.null;
+    }
+    if (kind === "string") {
+      return track(context.newString(value as string), tracked);
     }
     let json: string;
     try {
@@ -1022,8 +1268,10 @@ export class PluginRuntime {
         "Plugin arguments must be JSON-serializable",
       );
     }
-    // Parenthesize: an object/array JSON literal is a syntax error as a
-    // bare statement (parsed as a block), but not as an expression.
+    if (jsonParseFn && jsonParseFn.alive) {
+      return this.rawJsonToHandle(context, json, tracked, jsonParseFn);
+    }
+    // Fallback when no cached JSON.parse handle is available.
     const result = track(
       context.evalCode(`(${json})`, "argument", { type: "global" }),
       tracked,
@@ -1035,6 +1283,45 @@ export class PluginRuntime {
     }
   }
 
+  /** Parse a raw JSON string directly into the guest via cached `JSON.parse`. */
+  private rawJsonToHandle(
+    context: QuickJSContext,
+    json: string,
+    tracked: Disposable[],
+    jsonParseFn: QuickJSHandle,
+  ): QuickJSHandle {
+    const strHandle = context.newString(json);
+    let parsed: ReturnType<QuickJSContext["callFunction"]>;
+    try {
+      parsed = track(
+        context.callFunction(jsonParseFn, context.undefined, strHandle),
+        tracked,
+      );
+    } finally {
+      strHandle.dispose();
+    }
+    try {
+      return context.unwrapResult(parsed);
+    } catch (error) {
+      throw this.classify(error, "PLUGIN_RUNTIME_ERROR");
+    }
+  }
+
+  /** Convert an array of integer handles directly without JSON/evalCode. */
+  private intsToHandle(
+    context: QuickJSContext,
+    ids: readonly number[],
+    tracked: Disposable[],
+  ): QuickJSHandle {
+    const arr = track(context.newArray(), tracked);
+    for (let i = 0; i < ids.length; i += 1) {
+      const num = context.newNumber(ids[i]!);
+      context.setProp(arr, i, num);
+      num.dispose();
+    }
+    return arr;
+  }
+
   /** Build the controlled PluginContext object for one capability call. */
   private buildPluginContext(
     context: QuickJSContext,
@@ -1043,7 +1330,12 @@ export class PluginRuntime {
     opAbort: AbortController,
   ): QuickJSHandle {
     const contextObject = track(context.newObject(), tracked);
-    const manifestHandle = this.jsonToHandle(context, handle.manifest, tracked);
+    const manifestHandle = this.rawJsonToHandle(
+      context,
+      handle.manifestJson,
+      tracked,
+      handle.jsonParseFn,
+    );
     const logFn = context.newFunction("log", (...logArgs: QuickJSHandle[]) => {
       const parts: string[] = [];
       for (const arg of logArgs) {
@@ -1085,7 +1377,7 @@ export class PluginRuntime {
           const fallback = this.readValue(context, args[1]);
           const value = handle.store.get(key, fallback);
           if (value === undefined) return context.undefined;
-          return this.jsonToHandle(context, value, tracked);
+          return this.jsonToHandle(context, value, tracked, handle.jsonParseFn);
         }),
         tracked,
       );
@@ -1100,17 +1392,33 @@ export class PluginRuntime {
               tracked,
             );
           }
-          // Guest functions are refused EXPLICITLY: `dump()` renders a
-          // function as its own source text, so without this guard
-          // `store.set("f", () => 1)` would quietly store the STRING
-          // "() => 1" and read back as text.
-          if (args[1] !== undefined && context.typeof(args[1]) === "function") {
-            return this.phase5Rejected(
-              handle,
-              "STORE_INVALID_VALUE",
-              "Functions cannot be stored (the value would be kept as source text)",
-              tracked,
-            );
+          // Guest functions (top-level or nested inside objects/arrays) are
+          // refused EXPLICITLY: `dump()` renders a function as its own
+          // source text, so without this guard functions would silently
+          // become strings.
+          if (args[1] !== undefined) {
+            const valType = context.typeof(args[1]);
+            let hasFn = valType === "function";
+            if (!hasFn && valType === "object" && handle.guestHasFn) {
+              const checkRes = track(
+                context.callFunction(handle.guestHasFn, context.undefined, args[1]),
+                tracked,
+              );
+              try {
+                const boolHandle = track(context.unwrapResult(checkRes), tracked);
+                hasFn = context.dump(boolHandle) === true;
+              } catch {
+                hasFn = false;
+              }
+            }
+            if (hasFn) {
+              return this.phase5Rejected(
+                handle,
+                "STORE_INVALID_VALUE",
+                "Functions cannot be stored (the value would be kept as source text)",
+                tracked,
+              );
+            }
           }
           const value = this.readValue(context, args[1]);
           // A mirror setting may only hold one of the manifest's declared
@@ -1157,13 +1465,13 @@ export class PluginRuntime {
       );
       const storeKeys = track(
         context.newFunction("keys", () =>
-          this.jsonToHandle(context, handle.store.keys(), tracked),
+          this.jsonToHandle(context, handle.store.keys(), tracked, handle.jsonParseFn),
         ),
         tracked,
       );
       const storeAll = track(
         context.newFunction("all", () =>
-          this.jsonToHandle(context, handle.store.all(), tracked),
+          this.jsonToHandle(context, handle.store.all(), tracked, handle.jsonParseFn),
         ),
         tracked,
       );
@@ -1173,7 +1481,24 @@ export class PluginRuntime {
       context.setProp(storeObject, "has", storeHas);
       context.setProp(storeObject, "keys", storeKeys);
       context.setProp(storeObject, "all", storeAll);
-      context.setProp(contextObject, "store", storeObject);
+      if (handle.guestStoreWrapperFn) {
+        const wrappedRes = track(
+          context.callFunction(
+            handle.guestStoreWrapperFn,
+            context.undefined,
+            storeObject,
+          ),
+          tracked,
+        );
+        try {
+          const wrappedStore = track(context.unwrapResult(wrappedRes), tracked);
+          context.setProp(contextObject, "store", wrappedStore);
+        } catch {
+          context.setProp(contextObject, "store", storeObject);
+        }
+      } else {
+        context.setProp(contextObject, "store", storeObject);
+      }
     }
 
     // context.http — the ONLY network surface a plugin has. Absent
@@ -1207,19 +1532,10 @@ export class PluginRuntime {
 
     // context.json — Phase 5. The implementation is a STATIC guest-side
     // source (no plugin data, no host identifiers) wrapping the guest's
-    // native JSON. It throws structured { code, message } objects on
-    // failure. No value crosses the Wasm boundary for JSON work.
-    // Not evaluated at all when the capability is disabled.
-    if (handle.permissions.json) {
-      const jsonEvalResult = track(
-        context.evalCode(PHASE5_JSON_GUEST_SOURCE, "phase5-json", {
-          type: "global",
-        }),
-        tracked,
-      );
-      const jsonObject = context.unwrapResult(jsonEvalResult);
-      track(jsonObject, tracked);
-      context.setProp(contextObject, "json", jsonObject);
+    // native JSON, compiled once at load time and frozen so calls remain
+    // isolated. It throws structured { code, message } objects on failure.
+    if (handle.permissions.json && handle.guestJsonObject) {
+      context.setProp(contextObject, "json", handle.guestJsonObject);
     }
 
     // context.html — Phase 5. Host-bridged synchronous functions: the
@@ -1262,6 +1578,36 @@ export class PluginRuntime {
       context.setProp(htmlObject, "parse", htmlParseFn);
       context.setProp(htmlObject, "select", htmlSelectFn);
       context.setProp(htmlObject, "extract", htmlExtractFn);
+      if (useHandles) {
+        const htmlSelectOneFn = track(
+          context.newFunction("selectOne", (...args: QuickJSHandle[]) =>
+            this.phase5SelectOneV2(handle, args[0], args[1], tracked),
+          ),
+          tracked,
+        );
+        const htmlExtractManyFn = track(
+          context.newFunction("extractMany", (...args: QuickJSHandle[]) =>
+            this.phase5ExtractManyV2(handle, args[0], args[1], tracked),
+          ),
+          tracked,
+        );
+        const htmlTextFn = track(
+          context.newFunction("text", (...args: QuickJSHandle[]) =>
+            this.phase5TextV2(handle, args[0], tracked),
+          ),
+          tracked,
+        );
+        const htmlAttrFn = track(
+          context.newFunction("attr", (...args: QuickJSHandle[]) =>
+            this.phase5AttrV2(handle, args[0], args[1], tracked),
+          ),
+          tracked,
+        );
+        context.setProp(htmlObject, "selectOne", htmlSelectOneFn);
+        context.setProp(htmlObject, "extractMany", htmlExtractManyFn);
+        context.setProp(htmlObject, "text", htmlTextFn);
+        context.setProp(htmlObject, "attr", htmlAttrFn);
+      }
       context.setProp(contextObject, "html", htmlObject);
     }
 
@@ -1272,10 +1618,10 @@ export class PluginRuntime {
   // apiVersion 2: handle-based HTML capability
   // ------------------------------------------------------------------
 
-  /** Store a document/element and return its handle, or throw Phase5Error. */
+  /** Store a live DOM document/element and return its handle, or throw Phase5Error. */
   private storeHtmlHandle(
     handle: LoadedPluginHandle,
-    value: HtmlDocument | HtmlElement,
+    value: DomDocument | DomElement,
   ): number {
     const table = handle.htmlHandles;
     if (table.size() >= PHASE5_LIMITS.maxHtmlHandles) {
@@ -1286,7 +1632,7 @@ export class PluginRuntime {
     }
     const id = table.next;
     table.next += 1;
-    if (value.type === "document") {
+    if (value.type === "root") {
       table.documents.set(id, value);
     } else {
       table.elements.set(id, value);
@@ -1343,8 +1689,9 @@ export class PluginRuntime {
       );
     }
     try {
-      const document = parseHtml(html);
-      return this.jsonToHandle(context, this.storeHtmlHandle(handle, document), tracked);
+      const document = parseHtmlDom(html);
+      if (handle.activeTrace) handle.activeTrace.htmlParses += 1;
+      return track(context.newNumber(this.storeHtmlHandle(handle, document)), tracked);
     } catch (error) {
       return this.phase5V2Rejected(
         handle,
@@ -1392,9 +1739,13 @@ export class PluginRuntime {
       );
     }
     try {
-      const matches = selectHtml(root, context.getString(selectorArg));
-      const ids = matches.map((element) => this.storeHtmlHandle(handle, element));
-      return this.jsonToHandle(context, ids, tracked);
+      const matches = selectHtmlDom(root, context.getString(selectorArg));
+      if (handle.activeTrace) handle.activeTrace.htmlSelects += 1;
+      const ids: number[] = [];
+      for (let i = 0; i < matches.length; i += 1) {
+        ids.push(this.storeHtmlHandle(handle, matches[i]!));
+      }
+      return this.intsToHandle(context, ids, tracked);
     } catch (error) {
       return this.phase5V2Rejected(
         handle,
@@ -1431,7 +1782,13 @@ export class PluginRuntime {
       );
     }
     try {
-      return this.jsonToHandle(context, extractHtml(element), tracked);
+      if (handle.activeTrace) handle.activeTrace.htmlExtracts += 1;
+      return this.jsonToHandle(
+        context,
+        extractHtmlDom(element),
+        tracked,
+        handle.jsonParseFn,
+      );
     } catch (error) {
       return this.phase5V2Rejected(
         handle,
@@ -1440,6 +1797,213 @@ export class PluginRuntime {
         tracked,
       );
     }
+  }
+
+  /** v2 `html.selectOne(documentHandle, selector)` → handle or `null`. */
+  private phase5SelectOneV2(
+    handle: LoadedPluginHandle,
+    documentArg: QuickJSHandle | undefined,
+    selectorArg: QuickJSHandle | undefined,
+    tracked: Disposable[],
+  ): QuickJSHandle {
+    const context = handle.context;
+    const documentId = this.readHandleArg(context, documentArg);
+    if (documentId === null) {
+      return this.phase5V2Rejected(
+        handle,
+        "HTML_SELECT_ERROR",
+        "html.selectOne() requires a document handle from html.parse()",
+        tracked,
+      );
+    }
+    if (selectorArg === undefined || context.typeof(selectorArg) !== "string") {
+      return this.phase5V2Rejected(
+        handle,
+        "HTML_INVALID_SELECTOR",
+        "html.selectOne() requires a non-empty selector string",
+        tracked,
+      );
+    }
+    const root =
+      handle.htmlHandles.documents.get(documentId) ??
+      handle.htmlHandles.elements.get(documentId);
+    if (root === undefined) {
+      return this.phase5V2Rejected(
+        handle,
+        "HTML_STALE_HANDLE",
+        "html handle is expired or unknown (handles are valid for one capability call)",
+        tracked,
+      );
+    }
+    try {
+      const match = selectOneHtmlDom(root, context.getString(selectorArg));
+      if (handle.activeTrace) handle.activeTrace.htmlSelects += 1;
+      if (match === null) return context.null;
+      return track(context.newNumber(this.storeHtmlHandle(handle, match)), tracked);
+    } catch (error) {
+      return this.phase5V2Rejected(
+        handle,
+        error instanceof Phase5Error ? error.code : "HTML_SELECT_ERROR",
+        error instanceof Phase5Error ? error.message : "HTML selection failed",
+        tracked,
+      );
+    }
+  }
+
+  /** v2 `html.extractMany(handles, fields?)` → projected objects in 1 crossing. */
+  private phase5ExtractManyV2(
+    handle: LoadedPluginHandle,
+    handlesArg: QuickJSHandle | undefined,
+    fieldsArg: QuickJSHandle | undefined,
+    tracked: Disposable[],
+  ): QuickJSHandle {
+    const context = handle.context;
+    if (handlesArg === undefined || context.typeof(handlesArg) !== "object") {
+      return this.phase5V2Rejected(
+        handle,
+        "HTML_INVALID_ELEMENT",
+        "html.extractMany() requires an array of element handles",
+        tracked,
+      );
+    }
+    const rawIds = context.dump(handlesArg);
+    if (!Array.isArray(rawIds)) {
+      return this.phase5V2Rejected(
+        handle,
+        "HTML_INVALID_ELEMENT",
+        "html.extractMany() requires an array of element handles",
+        tracked,
+      );
+    }
+    if (rawIds.length > PHASE5_LIMITS.maxSelectResults) {
+      return this.phase5V2Rejected(
+        handle,
+        "HTML_TOO_MANY_RESULTS",
+        `html.extractMany() accepts at most ${PHASE5_LIMITS.maxSelectResults} handles`,
+        tracked,
+      );
+    }
+    let fields: string[] | undefined;
+    if (fieldsArg !== undefined && context.typeof(fieldsArg) !== "undefined") {
+      const rawFields = context.dump(fieldsArg);
+      if (Array.isArray(rawFields) && rawFields.every((f) => typeof f === "string")) {
+        fields = rawFields;
+      } else {
+        return this.phase5V2Rejected(
+          handle,
+          "HTML_INVALID_INPUT",
+          "html.extractMany() optional fields argument must be an array of strings",
+          tracked,
+        );
+      }
+    }
+    try {
+      const out: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < rawIds.length; i += 1) {
+        const id = rawIds[i] as unknown;
+        if (typeof id !== "number" || !Number.isInteger(id) || id <= 0) {
+          return this.phase5V2Rejected(
+            handle,
+            "HTML_INVALID_ELEMENT",
+            "html.extractMany() requires valid element handles",
+            tracked,
+          );
+        }
+        const el = handle.htmlHandles.elements.get(id);
+        if (el === undefined) {
+          return this.phase5V2Rejected(
+            handle,
+            "HTML_STALE_HANDLE",
+            "html handle is expired or unknown (handles are valid for one capability call)",
+            tracked,
+          );
+        }
+        out.push(
+          fields === undefined
+            ? (extractHtmlDom(el) as unknown as Record<string, unknown>)
+            : (extractHtmlDom(el, fields) as unknown as Record<string, unknown>),
+        );
+      }
+      if (handle.activeTrace) handle.activeTrace.htmlExtracts += out.length;
+      return this.jsonToHandle(context, out, tracked, handle.jsonParseFn);
+    } catch (error) {
+      return this.phase5V2Rejected(
+        handle,
+        error instanceof Phase5Error ? error.code : "HTML_EXTRACT_ERROR",
+        error instanceof Phase5Error ? error.message : "HTML extraction failed",
+        tracked,
+      );
+    }
+  }
+
+  /** v2 `html.text(elementHandle)` → normalized text string. */
+  private phase5TextV2(
+    handle: LoadedPluginHandle,
+    arg: QuickJSHandle | undefined,
+    tracked: Disposable[],
+  ): QuickJSHandle {
+    const context = handle.context;
+    const elementId = this.readHandleArg(context, arg);
+    if (elementId === null) {
+      return this.phase5V2Rejected(
+        handle,
+        "HTML_INVALID_ELEMENT",
+        "html.text() requires an element handle from html.select()",
+        tracked,
+      );
+    }
+    const element = handle.htmlHandles.elements.get(elementId);
+    if (element === undefined) {
+      return this.phase5V2Rejected(
+        handle,
+        "HTML_STALE_HANDLE",
+        "html handle is expired or unknown (handles are valid for one capability call)",
+        tracked,
+      );
+    }
+    if (handle.activeTrace) handle.activeTrace.htmlExtracts += 1;
+    return track(context.newString(extractTextDom(element)), tracked);
+  }
+
+  /** v2 `html.attr(elementHandle, name)` → string or `undefined`. */
+  private phase5AttrV2(
+    handle: LoadedPluginHandle,
+    arg: QuickJSHandle | undefined,
+    nameArg: QuickJSHandle | undefined,
+    tracked: Disposable[],
+  ): QuickJSHandle {
+    const context = handle.context;
+    const elementId = this.readHandleArg(context, arg);
+    if (elementId === null) {
+      return this.phase5V2Rejected(
+        handle,
+        "HTML_INVALID_ELEMENT",
+        "html.attr() requires an element handle from html.select()",
+        tracked,
+      );
+    }
+    if (nameArg === undefined || context.typeof(nameArg) !== "string") {
+      return this.phase5V2Rejected(
+        handle,
+        "HTML_INVALID_INPUT",
+        "html.attr() requires an attribute name string",
+        tracked,
+      );
+    }
+    const element = handle.htmlHandles.elements.get(elementId);
+    if (element === undefined) {
+      return this.phase5V2Rejected(
+        handle,
+        "HTML_STALE_HANDLE",
+        "html handle is expired or unknown (handles are valid for one capability call)",
+        tracked,
+      );
+    }
+    if (handle.activeTrace) handle.activeTrace.htmlExtracts += 1;
+    const value = extractAttrDom(element, context.getString(nameArg));
+    return value === undefined
+      ? context.undefined
+      : track(context.newString(value), tracked);
   }
 
   /**
@@ -1532,6 +2096,7 @@ export class PluginRuntime {
       context,
       { code, message },
       tracked,
+      handle.jsonParseFn,
     );
     deferred.reject(errorHandle);
     errorHandle.dispose();
@@ -1572,6 +2137,7 @@ export class PluginRuntime {
         context,
         parseHtml(html, { maxDepth: PHASE5_LIMITS.maxHtmlDeliveryDepth }),
         tracked,
+        handle.jsonParseFn,
       );
     } catch (error) {
       // Only engine-controlled text crosses the boundary: Phase5Error
@@ -1630,6 +2196,7 @@ export class PluginRuntime {
         context,
         selectHtml(root, context.getString(selArg)),
         tracked,
+        handle.jsonParseFn,
       );
     } catch (error) {
       return this.phase5Rejected(
@@ -1673,7 +2240,12 @@ export class PluginRuntime {
       );
     }
     try {
-      return this.jsonToHandle(context, extractHtml(element), tracked);
+      return this.jsonToHandle(
+        context,
+        extractHtml(element),
+        tracked,
+        handle.jsonParseFn,
+      );
     } catch (error) {
       return this.phase5Rejected(
         handle,
@@ -1852,6 +2424,8 @@ export class PluginRuntime {
       message: "HTTP request failed",
     };
 
+    const trace = handle.activeTrace;
+    const httpStarted = trace ? performance.now() : 0;
     try {
       // The declared-domain allowlist is enforced inside the client on
       // every hop, so a redirect cannot leave the plugin's declared
@@ -1860,29 +2434,45 @@ export class PluginRuntime {
         request.url,
         request.options,
         signal,
-        { allowedDomains: handle.allowedDomains },
+        {
+          allowedDomains: handle.allowedDomains,
+          cacheScope: handle.pluginId,
+          onBytes: trace ? (bytes) => { trace.httpBytes += bytes; } : undefined,
+        },
       );
-      if (operation === "getJson") {
-        try {
-          payload = JSON.parse(response.body) as unknown;
-        } catch {
-          ok = false;
-          errorObject = {
-            code: "HTTP_INVALID_JSON",
-            message: "Response body is not valid JSON",
-          };
-        }
-      } else {
-        payload = response;
+      if (trace) {
+        trace.httpRequests += 1;
+        trace.httpTimeMs += performance.now() - httpStarted;
       }
+      if (operation === "getJson") {
+        // Parse directly inside QuickJS (via cached `JSON.parse`) instead of
+        // host JSON.parse → JSON.stringify → guest evalCode.
+        await this.settleHttpResult(
+          handle,
+          deferred,
+          true,
+          response.body,
+          errorObject,
+          true,
+        );
+        return;
+      }
+      payload = response;
     } catch (error) {
       ok = false;
+      if (trace) {
+        trace.httpRequests += 1;
+        trace.httpTimeMs += performance.now() - httpStarted;
+        if (error instanceof HttpError && error.code === "HTTP_DOMAIN_NOT_ALLOWED") {
+          trace.blockedDomains += 1;
+        }
+      }
       if (error instanceof HttpError) {
         errorObject = { code: error.code, message: error.message };
       }
     }
 
-    await this.settleHttpResult(handle, deferred, ok, payload, errorObject);
+    await this.settleHttpResult(handle, deferred, ok, payload, errorObject, false);
   }
 
   /** Settle the guest promise with a precomputed structured error. */
@@ -1891,7 +2481,7 @@ export class PluginRuntime {
     deferred: QuickJSDeferredPromise,
     errorObject: HttpErrorObject,
   ): Promise<void> {
-    await this.settleHttpResult(handle, deferred, false, undefined, errorObject);
+    await this.settleHttpResult(handle, deferred, false, undefined, errorObject, false);
   }
 
   /**
@@ -1906,6 +2496,7 @@ export class PluginRuntime {
     ok: boolean,
     payload: unknown,
     errorObject: HttpErrorObject,
+    isRawJson: boolean,
   ): Promise<void> {
     if (handle.disposed || !deferred.alive) {
       return;
@@ -1914,17 +2505,56 @@ export class PluginRuntime {
     let settled = false;
     try {
       const context = handle.context;
-      const value = ok ? payload : errorObject;
-      const valueHandle = this.jsonToHandle(context, value, localTracked);
-      if (ok) {
-        deferred.resolve(valueHandle);
+      let valueHandle: QuickJSHandle;
+      if (ok && isRawJson) {
+        const strHandle = context.newString(payload as string);
+        let parsed: ReturnType<QuickJSContext["callFunction"]>;
+        try {
+          parsed = track(
+            context.callFunction(handle.jsonParseFn, context.undefined, strHandle),
+            localTracked,
+          );
+        } finally {
+          strHandle.dispose();
+        }
+        try {
+          valueHandle = context.unwrapResult(parsed);
+          track(valueHandle, localTracked);
+          deferred.resolve(valueHandle);
+          valueHandle.dispose();
+        } catch {
+          // Body was not valid JSON: reject with the structured HTTP error.
+          const errHandle = this.jsonToHandle(
+            context,
+            {
+              code: "HTTP_INVALID_JSON",
+              message: "Response body is not valid JSON",
+            },
+            localTracked,
+            handle.jsonParseFn,
+          );
+          deferred.reject(errHandle);
+          errHandle.dispose();
+        }
+        settled = true;
       } else {
-        deferred.reject(valueHandle);
+        const value = ok ? payload : errorObject;
+        valueHandle = this.jsonToHandle(
+          context,
+          value,
+          localTracked,
+          handle.jsonParseFn,
+        );
+        if (ok) {
+          deferred.resolve(valueHandle);
+        } else {
+          deferred.reject(valueHandle);
+        }
+        settled = true;
+        // Ownership: resolve/reject pass the handle to the guest promise
+        // machinery; the host-side handle is released here.
+        valueHandle.dispose();
       }
-      settled = true;
-      // Ownership: resolve/reject pass the handle to the guest promise
-      // machinery; the host-side handle is released here.
-      valueHandle.dispose();
     } catch {
       // The guest context vanished (plugin disposed) while the request
       // was in flight. The operation is over; there is nothing to
@@ -1937,7 +2567,7 @@ export class PluginRuntime {
       }
     }
     if (settled) {
-      this.pumpJobsQuiet(handle, localTracked);
+      this.pumpJobsQuiet(handle);
     }
   }
 
@@ -1948,18 +2578,31 @@ export class PluginRuntime {
    * capability's own promise, so the pump must keep draining the queue
    * so the promise bridge can fire.
    */
-  private pumpJobsQuiet(handle: LoadedPluginHandle, tracked: Disposable[]): void {
-    if (handle.disposed) {
+  private pumpJobsQuiet(handle: LoadedPluginHandle): void {
+    if (handle.disposed || !handle.runtime.alive) {
       return;
     }
     const runtime = handle.runtime;
-    while (!handle.disposed && runtime.hasPendingJob()) {
-      const jobs = track(runtime.executePendingJobs(), tracked);
-      if (jobs.error !== undefined) {
-        try {
-          handle.context.unwrapResult(jobs);
-        } catch {
-          // Guest job error: intentionally not rethrown here (see above).
+    const jobTracked: Disposable[] = [];
+    try {
+      while (!handle.disposed && runtime.alive && runtime.hasPendingJob()) {
+        const jobs = track(runtime.executePendingJobs(), jobTracked);
+        if (jobs.error !== undefined) {
+          try {
+            handle.context.unwrapResult(jobs);
+          } catch {
+            // Guest job error: intentionally not rethrown here (see above).
+          }
+        }
+      }
+    } finally {
+      for (const d of jobTracked) {
+        if (d.alive) {
+          try {
+            d.dispose();
+          } catch {
+            // Guest already torn down.
+          }
         }
       }
     }
@@ -1991,7 +2634,17 @@ export class PluginRuntime {
       };
     }
     try {
-      return readFileSync(resolved, "utf8");
+      const realDir = realpathSync(pluginDir);
+      const realTarget = realpathSync(resolved);
+      const realRel = path.relative(realDir, realTarget);
+      if (realRel === "" || realRel.startsWith("..") || path.isAbsolute(realRel)) {
+        return {
+          error: new Error(
+            `Plugin module imports must stay inside the plugin directory: '${name}'`,
+          ),
+        };
+      }
+      return readFileSync(realTarget, "utf8");
     } catch {
       return { error: new Error(`Cannot find plugin module: '${name}'`) };
     }
@@ -2105,4 +2758,133 @@ function errorMessageDetail(error: Error): string {
 function firstLine(value: string): string {
   const index = value.indexOf("\n");
   return index === -1 ? value : value.slice(0, index);
+}
+
+/** Options for `PluginPool` (lazy loading + idle-LRU runtime eviction). */
+export interface PluginPoolOptions {
+  /** Maximum concurrently loaded QuickJS plugin heaps. Default 16. */
+  maxLoadedPlugins?: number;
+}
+
+interface PoolEntry {
+  plugin: LoadedPlugin;
+  inUse: number;
+  lastUsed: number;
+}
+
+/**
+ * Lazy-loading LRU pool over a `PluginRuntime`.
+ *
+ * Applications with hundreds of installed plugins can keep every plugin
+ * metadata record in memory while bounding live QuickJS/Wasm heaps to
+ * `maxLoadedPlugins`. Busy plugins are never evicted mid-execution.
+ */
+export class PluginPool {
+  private readonly runtime: PluginRuntime;
+  private readonly maxLoadedPlugins: number;
+  private readonly entries = new Map<string, PoolEntry>();
+  private readonly loading = new Map<string, Promise<PluginLoadResult>>();
+  private tick = 0;
+
+  constructor(runtime: PluginRuntime, options: PluginPoolOptions = {}) {
+    this.runtime = runtime;
+    this.maxLoadedPlugins = Math.max(
+      1,
+      Math.floor(options.maxLoadedPlugins ?? 16),
+    );
+  }
+
+  get loadedCount(): number {
+    return this.entries.size;
+  }
+
+  has(pluginId: string): boolean {
+    return this.entries.has(pluginId);
+  }
+
+  /** Ensure `plugin` is loaded, evicting the oldest idle runtime if over cap. */
+  async acquire(plugin: Plugin): Promise<PluginLoadResult> {
+    const id = plugin.manifest?.id;
+    if (!id) {
+      return {
+        ok: false,
+        error: {
+          type: "PLUGIN_LOAD_ERROR",
+          message: "Plugin is missing a validated manifest id",
+        },
+        loadTimeMs: 0,
+      };
+    }
+    const existing = this.entries.get(id);
+    if (existing) {
+      this.tick += 1;
+      existing.lastUsed = this.tick;
+      return { ok: true, plugin: existing.plugin, loadTimeMs: 0 };
+    }
+    const pending = this.loading.get(id);
+    if (pending) return pending;
+
+    const task = this.runtime.loadPlugin(plugin).then((res) => {
+      if (res.ok) {
+        this.tick += 1;
+        this.entries.set(id, { plugin: res.plugin, inUse: 0, lastUsed: this.tick });
+        this.evictIfNeeded(id);
+      }
+      return res;
+    }).finally(() => {
+      this.loading.delete(id);
+    });
+    this.loading.set(id, task);
+    return task;
+  }
+
+  /** Lazy-load if needed, execute `operation`, and keep the runtime warm until evicted. */
+  async execute(
+    plugin: Plugin,
+    operation: string,
+    args: readonly unknown[] = [],
+    options?: PluginExecuteOptions,
+  ): Promise<PluginExecutionResult> {
+    const load = await this.acquire(plugin);
+    if (!load.ok) {
+      return { success: false, error: load.error, executionTimeMs: load.loadTimeMs };
+    }
+    const entry = this.entries.get(load.plugin.pluginId);
+    if (entry) entry.inUse += 1;
+    try {
+      return await this.runtime.execute(load.plugin, operation, args, options);
+    } finally {
+      if (entry) {
+        entry.inUse = Math.max(0, entry.inUse - 1);
+        this.tick += 1;
+        entry.lastUsed = this.tick;
+      }
+      this.evictIfNeeded();
+    }
+  }
+
+  private evictIfNeeded(protectId?: string): void {
+    while (this.entries.size > this.maxLoadedPlugins) {
+      let victimId: string | null = null;
+      let oldestTick = Infinity;
+      for (const [id, entry] of this.entries) {
+        if (id === protectId || entry.inUse > 0) continue;
+        if (entry.lastUsed < oldestTick) {
+          oldestTick = entry.lastUsed;
+          victimId = id;
+        }
+      }
+      if (victimId === null) break;
+      const victim = this.entries.get(victimId);
+      this.entries.delete(victimId);
+      if (victim) this.runtime.dispose(victim.plugin);
+    }
+  }
+
+  clear(): void {
+    for (const entry of this.entries.values()) {
+      this.runtime.dispose(entry.plugin);
+    }
+    this.entries.clear();
+  }
 }

@@ -2,14 +2,43 @@
 
 Lightweight, cross-platform plugin engine for a future media/streaming application. This repository contains the **engine only** — no UI, browser automation, or media-player application.
 
-## Current status: v0.4.0 — Phases 1–6 complete + Phase 7 validation tooling
+## Current status: v0.5.0 — Phases 1–6 complete + Phase 7 validation tooling
 
 **Phases 1–6 are the production runtime and are complete.** Phase 7 is
 final validation and developer-only tooling (security regression, CLI
 end-to-end, and lifecycle/concurrency tests plus a benchmark harness); it
 adds no runtime capability. `ENGINE_PHASE` therefore stays **6**;
-`ENGINE_VERSION` is **0.4.0** and `ENGINE_API_VERSION` is **2**. See the
+`ENGINE_VERSION` is **0.5.0** and `ENGINE_API_VERSION` is **2**. **341/341
+tests pass** across unit, security, HTTP, conformance, CLI, and sandbox
+suites. See `benchmarks/v0.5.0.txt` for measured performance and the
 roadmap in `ARCHITECTURE.md`.
+
+**Highlights on `perf/faster-engine` (on top of v0.5.0):**
+
+- **Zero-copy v2 DOM handles + compiled selector LRU cache** plus batch
+  helpers (`selectOne`, `extractMany(handles, fields?)`, `text`, `attr`).
+  `extractMany` with field projection runs **0.28 ms** for 20 cards
+  (**2.4× faster** than v2 single-extract, **30× faster** than v1).
+- **Direct guest value transfers** (no `evalCode` on hot paths), frozen
+  cached `context.json`, zero double-parse for `http.getJson()`, and a
+  per-call in-guest `context.store` read cache (**100 reads in 0.12 ms** —
+  **5.2× faster** than `main`).
+- **IP-pinned keep-alive `HttpClient`** with bounded `DnsCache`,
+  gzip/deflate/br decompression capped on decoded bytes, cross-origin
+  redirect header stripping, and opt-in scoped GET cache + singleflight.
+  Loopback host requests dropped **0.96 ms → 0.47 ms (2.04× faster)**.
+- **Progressive `collectSourcesStream()` + `softTimeoutMs`**, in-flight
+  `AbortSignal` cancellation, `rankSources()` weighted scoring,
+  `PluginReliabilityTracker`, `MirrorHealthTracker`, opt-in
+  `probeTopSources()`, and `PluginPool` (lazy load + idle-LRU eviction).
+- **Rich playback metadata** (`isDownload`, `bitrate`, `codec`, `hdr`,
+  `audioLanguages`, `sizeBytes`, `skipTimings`), `providers[]` multi-feed
+  manifests, `MediaRequest` input type, `manifestSha256` + multi-file
+  verified registry bundles + `fetchMirrorDelta()`.
+- **Pure-JS SDK (`stream-plugin-engine/sdk`)** (`parseM3u8`, UTF-8
+  Base64, SHA-256, HMAC-SHA-256, query/URL helpers), **`conformance/*.json`**
+  cross-platform vectors, and upgraded **`spe` CLI** (`init`, `bundle`,
+  `test`, `pack`, `dev`, `run --trace`, `validate`, `list`).
 
 **v0.4.0 adds what the other plugin systems have — implemented from
 scratch, and faster.** Three ecosystems were studied for this release
@@ -232,7 +261,8 @@ A plugin is a directory inside `plugins/` with `manifest.json` and an ES-module 
 only reach `example.com` and its subdomains — see
 [Enforced declared domains](#enforced-declared-domains-v020). `apiVersion`
 declares the plugin contract revision the plugin was written against and is
-checked against `ENGINE_API_VERSION` (currently `1`). Both fields are
+checked against `ENGINE_API_VERSION` (currently `2`, handle-based `html`
+with `selectOne`/`extractMany`/`text`/`attr`). Both fields are
 optional; a plugin without `domains` is unrestricted by that gate.
 
 ```js

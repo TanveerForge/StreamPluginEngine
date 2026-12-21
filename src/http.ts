@@ -27,13 +27,22 @@
  * - The engine sets a default User-Agent; it never injects host
  *   credentials or environment data.
  */
+import http from "node:http";
+import https from "node:https";
+import type { IncomingMessage } from "node:http";
+import type { LookupAddress } from "node:dns";
+import type { Duplex } from "node:stream";
+import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
+
 import {
   DEFAULT_NETWORK_POLICY,
+  DnsCache,
   checkDeclaredDomain,
-  checkRequestTarget,
+  hostFromUrl,
+  resolveAndCheckTarget,
   systemResolver,
 } from "./network.js";
-import type { AddressResolver, NetworkPolicy } from "./network.js";
+import type { AddressResolver, NetworkPolicy, PinnedAddress } from "./network.js";
 
 export type HttpMethod = "GET" | "POST";
 
@@ -149,6 +158,16 @@ export const DEFAULT_HTTP_LIMITS: HttpLimits = {
   maxRequestBodyBytes: 1024 * 1024, // 1 MiB
 };
 
+/** Optional per-scope GET response cache + singleflight deduplication. */
+export interface HttpCacheOptions {
+  /** Enable GET response caching & singleflight dedup. Default false. */
+  enabled?: boolean;
+  /** Default TTL when response lacks `Cache-Control: max-age=...` (ms). Default 30_000. */
+  defaultTtlMs?: number;
+  /** Maximum cached entries across all scopes. Default 256. */
+  maxEntries?: number;
+}
+
 export interface HttpClientOptions {
   /** Override individual engine limits (all optional). */
   limits?: Partial<HttpLimits>;
@@ -165,6 +184,16 @@ export interface HttpClientOptions {
    * Injectable so tests stay offline and deterministic.
    */
   resolver?: AddressResolver;
+  /**
+   * TTL (ms) for the built-in DNS cache used when pinning validated IPs.
+   * Default 60_000; set `0` to disable DNS caching.
+   */
+  dnsCacheTtlMs?: number;
+  /**
+   * Optional per-scope GET response cache + singleflight dedup.
+   * Disabled by default so existing callers see every live request.
+   */
+  cache?: HttpCacheOptions;
 }
 
 interface EffectiveRequest {
@@ -191,6 +220,10 @@ interface EffectiveRequest {
  */
 export interface RequestPolicy {
   allowedDomains?: readonly string[];
+  /** Optional isolation key (e.g. plugin ID) for GET response cache & singleflight. */
+  cacheScope?: string;
+  /** Optional host-side byte counter callback for execution tracing. */
+  onBytes?: (bytes: number) => void;
 }
 
 /** Why the request's AbortController was fired (null = still running). */
@@ -199,8 +232,23 @@ interface AbortState {
 }
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+// Capture Node's built-in fetch at module load so we detect when a caller/test
+// monkey-patches `globalThis.fetch` (routing through it automatically while
+// keeping production traffic on the IP-pinned node:http/https agents).
+const NATIVE_FETCH = globalThis.fetch;
 // RFC 7230 "token" characters (no space, no comma).
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+/** Sensitive headers stripped automatically on cross-origin redirects. */
+const CROSS_ORIGIN_STRIP_HEADERS = new Set([
+  "authorization",
+  "cookie",
+  "proxy-authorization",
+]);
+
+interface CachedHttpResponse {
+  response: HttpResponse;
+  expiresAt: number;
+}
 
 /**
  * Host-side HTTP client used by the sandboxed runtime.
@@ -209,6 +257,10 @@ const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
  * hops) and returns a normalized response. All failures are thrown as
  * HttpError with a stable `code`; no host stack traces or objects are
  * part of the error.
+ *
+ * Uses pooled `node:http` / `node:https` agents with connection-level IP
+ * pinning whenever `resolveAndCheckTarget` returns a validated IP —
+ * eliminating duplicate DNS lookups and closing DNS-rebinding TOCTOU.
  */
 export class HttpClient {
   /** The effective engine limits (documented defaults + overrides). */
@@ -217,11 +269,35 @@ export class HttpClient {
   readonly network: NetworkPolicy;
   /** DNS resolver used for hostname policy checks (injectable). */
   private readonly resolver: AddressResolver;
+  /** Bounded DNS TTL cache feeding IP-pinned sockets. */
+  private readonly dnsCache: DnsCache;
+  private readonly cacheEnabled: boolean;
+  private readonly cacheDefaultTtlMs: number;
+  private readonly cacheMaxEntries: number;
+  private readonly responseCache = new Map<string, CachedHttpResponse>();
+  private readonly inflightGets = new Map<string, Promise<HttpResponse>>();
+  private readonly httpAgent: http.Agent;
+  private readonly httpsAgent: https.Agent;
 
   constructor(options: HttpClientOptions = {}) {
     this.limits = { ...DEFAULT_HTTP_LIMITS, ...options.limits };
     this.network = { ...DEFAULT_NETWORK_POLICY, ...options.network };
     this.resolver = options.resolver ?? systemResolver;
+    this.dnsCache = new DnsCache({ ttlMs: options.dnsCacheTtlMs });
+    this.cacheEnabled = options.cache?.enabled === true;
+    this.cacheDefaultTtlMs = Math.max(0, Math.floor(options.cache?.defaultTtlMs ?? 30_000));
+    this.cacheMaxEntries = Math.max(1, Math.floor(options.cache?.maxEntries ?? 256));
+    this.httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16 });
+    this.httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16 });
+  }
+
+  /** Close idle keep-alive sockets and clear caches. */
+  destroy(): void {
+    this.httpAgent.destroy();
+    this.httpsAgent.destroy();
+    this.dnsCache.clear();
+    this.responseCache.clear();
+    this.inflightGets.clear();
   }
 
   /**
@@ -232,7 +308,7 @@ export class HttpClient {
    * @param externalSignal Optional engine-side cancellation (e.g. the
    *   plugin's operation ending). Aborts map to HTTP_ABORTED.
    * @param policy Optional per-call policy derived from the plugin's
-   *   manifest (declared-domain allowlist). Absent = unrestricted.
+   *   manifest (declared-domain allowlist, cache scope, trace hook).
    */
   async request(
     url: string,
@@ -242,6 +318,62 @@ export class HttpClient {
   ): Promise<HttpResponse> {
     const effective = this.resolveOptions(options);
     const startUrl = validateUrl(url, this.limits.maxUrlLength);
+
+    // Optional scoped GET response cache + singleflight deduplication.
+    const cacheKey =
+      this.cacheEnabled && effective.method === "GET" && policy?.cacheScope
+        ? `${policy.cacheScope}\0${startUrl.toString()}\0${JSON.stringify(effective.headers)}`
+        : null;
+    if (cacheKey !== null && !externalSignal?.aborted) {
+      const now = Date.now();
+      const cached = this.responseCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        this.responseCache.delete(cacheKey);
+        this.responseCache.set(cacheKey, cached);
+        policy?.onBytes?.(Buffer.byteLength(cached.response.body, "utf8"));
+        return cloneHttpResponse(cached.response);
+      }
+      if (cached) {
+        this.responseCache.delete(cacheKey);
+      }
+      const existing = this.inflightGets.get(cacheKey);
+      if (existing) {
+        const shared = await existing;
+        policy?.onBytes?.(Buffer.byteLength(shared.body, "utf8"));
+        return cloneHttpResponse(shared);
+      }
+      const task = this.executeRequest(startUrl, effective, externalSignal, policy);
+      this.inflightGets.set(cacheKey, task);
+      try {
+        const res = await task;
+        if (res.status === 200) {
+          const ttl = parseCacheTtlMs(res.headers["cache-control"], this.cacheDefaultTtlMs);
+          if (ttl > 0) {
+            if (this.responseCache.size >= this.cacheMaxEntries) {
+              const oldest = this.responseCache.keys().next().value;
+              if (oldest !== undefined) this.responseCache.delete(oldest);
+            }
+            this.responseCache.set(cacheKey, {
+              response: cloneHttpResponse(res),
+              expiresAt: Date.now() + ttl,
+            });
+          }
+        }
+        return res;
+      } finally {
+        this.inflightGets.delete(cacheKey);
+      }
+    }
+
+    return this.executeRequest(startUrl, effective, externalSignal, policy);
+  }
+
+  private async executeRequest(
+    startUrl: URL,
+    effective: EffectiveRequest,
+    externalSignal?: AbortSignal,
+    policy?: RequestPolicy,
+  ): Promise<HttpResponse> {
     const controller = new AbortController();
     const state: AbortState = { reason: null };
 
@@ -250,10 +382,6 @@ export class HttpClient {
       state.reason = "timeout";
       controller.abort();
     }, effective.timeoutMs);
-    // The timer is ref'd on purpose: this method is awaited from the
-    // runtime while a plugin operation is in flight; the runtime's own
-    // deadline timer keeps the process alive. We still clear this timer
-    // in `finally` so completed requests never delay shutdown.
     const onExternalAbort = () => {
       state.reason = "external";
       controller.abort();
@@ -270,6 +398,7 @@ export class HttpClient {
 
     let method: HttpMethod = effective.method;
     let body: string | undefined = effective.body;
+    let headers: Record<string, string> = effective.headers;
     let currentUrl: URL = startUrl;
     let redirects = 0;
 
@@ -283,11 +412,8 @@ export class HttpClient {
           );
         }
 
-        // Declared-domain gate: the plugin's manifest `domains` are an
-        // enforced allowlist when enforcement is on and the plugin
-        // declared any. Checked BEFORE DNS/any I/O, and re-checked on
+        // Declared-domain gate: checked BEFORE DNS/any I/O, and re-checked on
         // every hop so a redirect cannot leave the declared surface.
-        // Rejection is structured (HTTP_DOMAIN_NOT_ALLOWED).
         const allowedDomains = policy?.allowedDomains ?? [];
         if (allowedDomains.length > 0) {
           const domainDecision = checkDeclaredDomain(currentUrl, allowedDomains);
@@ -296,42 +422,112 @@ export class HttpClient {
           }
         }
 
-        // Network policy gate: applied to the initial URL AND to every
-        // redirect hop, so a redirect can never smuggle a request into a
-        // blocked range. Rejection is structured (HTTP_FORBIDDEN_TARGET),
-        // never a host stack trace.
-        const decision = await checkRequestTarget(
+        // Network policy gate + DNS TTL cache + IP pinning.
+        const cachedResolver: AddressResolver = (hostname) =>
+          this.dnsCache.resolve(hostname, this.resolver);
+        const decision = await resolveAndCheckTarget(
           currentUrl,
           this.network,
-          this.resolver,
+          cachedResolver,
         );
         if (!decision.allowed) {
           throw new HttpError(decision.code, decision.message);
         }
 
-        let response: Response;
+        // Use native IP-pinned node:http/https sockets in production (eliminates
+        // duplicate DNS lookup + closes DNS-rebinding TOCTOU). When a test or
+        // host has overridden globalThis.fetch, honor that transport while
+        // keeping every engine policy gate identical.
+        if (globalThis.fetch !== NATIVE_FETCH) {
+          let fetchRes: Response;
+          try {
+            fetchRes = await fetch(currentUrl, {
+              method,
+              headers,
+              body: method === "POST" ? body : undefined,
+              redirect: "manual",
+              signal: controller.signal,
+            });
+          } catch (error) {
+            throw this.mapFetchError(error, effective.timeoutMs, state.reason);
+          }
+          if (REDIRECT_STATUSES.has(fetchRes.status)) {
+            const location = fetchRes.headers.get("location");
+            const redirHeaders = collectFetchHeaders(fetchRes.headers);
+            await discardFetchBody(fetchRes);
+            if (location === null) {
+              return {
+                status: fetchRes.status,
+                statusText: fetchRes.statusText,
+                headers: redirHeaders,
+                url: currentUrl.toString(),
+                body: "",
+              };
+            }
+            redirects += 1;
+            if (redirects > effective.maxRedirects) {
+              throw new HttpError(
+                "HTTP_TOO_MANY_REDIRECTS",
+                `HTTP request exceeded the maximum of ${effective.maxRedirects} redirects`,
+              );
+            }
+            if (fetchRes.status === 301 || fetchRes.status === 302 || fetchRes.status === 303) {
+              method = "GET";
+              body = undefined;
+            }
+            let nextRaw: string;
+            try {
+              nextRaw = new URL(location, currentUrl).toString();
+            } catch {
+              throw new HttpError(
+                "HTTP_INVALID_URL",
+                `Redirect Location is not a valid URL: '${truncate(location)}'`,
+              );
+            }
+            const nextUrl = validateUrl(nextRaw, this.limits.maxUrlLength);
+            if (nextUrl.origin !== currentUrl.origin) {
+              headers = stripSensitiveHeaders(headers);
+            }
+            currentUrl = nextUrl;
+            continue;
+          }
+          const fetchOut = await readBoundedFetchResponse(
+            fetchRes,
+            currentUrl,
+            effective,
+            controller,
+            state,
+          );
+          policy?.onBytes?.(Buffer.byteLength(fetchOut.body, "utf8"));
+          return fetchOut;
+        }
+
+        let res: IncomingMessage;
         try {
-          response = await fetch(currentUrl, {
+          res = await this.sendNodeRequest(
+            currentUrl,
             method,
-            headers: effective.headers,
-            body: method === "POST" ? body : undefined,
-            redirect: "manual",
-            signal: controller.signal,
-          });
+            headers,
+            body,
+            controller.signal,
+            decision.pinned,
+          );
         } catch (error) {
           throw this.mapFetchError(error, effective.timeoutMs, state.reason);
         }
 
-        if (REDIRECT_STATUSES.has(response.status)) {
-          const location = response.headers.get("location");
-          const headers = collectHeaders(response.headers);
-          await discardResponseBody(response);
-          if (location === null) {
-            // A redirect without a Location header is terminal.
+        const status = res.statusCode ?? 0;
+        const statusText = res.statusMessage ?? "";
+        const responseHeaders = collectNodeHeaders(res.headers);
+
+        if (REDIRECT_STATUSES.has(status)) {
+          const location = responseHeaders.location;
+          res.resume();
+          if (location === undefined) {
             return {
-              status: response.status,
-              statusText: response.statusText,
-              headers,
+              status,
+              statusText,
+              headers: responseHeaders,
               url: currentUrl.toString(),
               body: "",
             };
@@ -343,25 +539,39 @@ export class HttpClient {
               `HTTP request exceeded the maximum of ${effective.maxRedirects} redirects`,
             );
           }
-          // 301/302/303 switch to a body-less GET; 307/308 preserve the
-          // method and body.
-          if (response.status === 301 || response.status === 302 || response.status === 303) {
+          if (status === 301 || status === 302 || status === 303) {
             method = "GET";
             body = undefined;
           }
-          // Re-validate every hop with the same policy so a redirect can
-          // never escape to a disallowed scheme or URL.
-          currentUrl = validateUrl(new URL(location, currentUrl).toString(), this.limits.maxUrlLength);
+          let nextRaw: string;
+          try {
+            nextRaw = new URL(location, currentUrl).toString();
+          } catch {
+            throw new HttpError(
+              "HTTP_INVALID_URL",
+              `Redirect Location is not a valid URL: '${truncate(location)}'`,
+            );
+          }
+          const nextUrl = validateUrl(nextRaw, this.limits.maxUrlLength);
+          if (nextUrl.origin !== currentUrl.origin) {
+            headers = stripSensitiveHeaders(headers);
+          }
+          currentUrl = nextUrl;
           continue;
         }
 
-        return await readBoundedResponse(
-          response,
+        const out = await readBoundedNodeResponse(
+          res,
+          status,
+          statusText,
+          responseHeaders,
           currentUrl,
           effective,
           controller,
           state,
         );
+        policy?.onBytes?.(Buffer.byteLength(out.body, "utf8"));
+        return out;
       }
     } finally {
       clearTimeout(timer);
@@ -369,6 +579,60 @@ export class HttpClient {
         externalSignal.removeEventListener("abort", onExternalAbort);
       }
     }
+  }
+
+  private sendNodeRequest(
+    url: URL,
+    method: HttpMethod,
+    headers: Record<string, string>,
+    body: string | undefined,
+    signal: AbortSignal,
+    pinned?: PinnedAddress,
+  ): Promise<IncomingMessage> {
+    return new Promise<IncomingMessage>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason ?? new Error("aborted"));
+        return;
+      }
+      const isHttps = url.protocol === "https:";
+      const reqHeaders: Record<string, string> = { ...headers };
+      if (!hasHeaderCaseInsensitive(reqHeaders, "accept-encoding")) {
+        reqHeaders["accept-encoding"] = "gzip, deflate, br";
+      }
+      const bodyBuf =
+        method === "POST" && body !== undefined
+          ? Buffer.from(body, "utf8")
+          : undefined;
+      if (bodyBuf !== undefined && !hasHeaderCaseInsensitive(reqHeaders, "content-length")) {
+        reqHeaders["content-length"] = String(bodyBuf.byteLength);
+      }
+
+      const transport = isHttps ? https : http;
+      const reqOptions: https.RequestOptions = {
+        protocol: url.protocol,
+        hostname: hostFromUrl(url),
+        port: url.port || (isHttps ? 443 : 80),
+        path: `${url.pathname}${url.search}`,
+        method,
+        headers: reqHeaders,
+        agent: isHttps ? this.httpsAgent : this.httpAgent,
+        signal,
+      };
+      if (isHttps) {
+        reqOptions.servername = hostFromUrl(url);
+      }
+      if (pinned !== undefined) {
+        reqOptions.lookup = makePinnedLookup(pinned);
+      }
+
+      const req = transport.request(reqOptions, resolve);
+      req.once("error", reject);
+      if (bodyBuf !== undefined) {
+        req.end(bodyBuf);
+      } else {
+        req.end();
+      }
+    });
   }
 
   // ------------------------------------------------------------------
@@ -394,7 +658,7 @@ export class HttpClient {
     // Engine-controlled default; a plugin-provided user-agent (any case) wins.
     const hasUserAgent = Object.keys(headers).some((k) => k.toLowerCase() === "user-agent");
     if (!hasUserAgent) {
-      headers = { ...headers, "user-agent": "StreamPluginEngine/0.1 (plugin-http)" };
+      headers = { ...headers, "user-agent": "StreamPluginEngine/0.5.0 (plugin-http)" };
     }
 
     let body: string | undefined;
@@ -443,13 +707,74 @@ export class HttpClient {
     // fetch wraps network failures in TypeError("fetch failed"); the
     // useful detail (if any) is on `cause`. We surface only a short,
     // non-sensitive code (e.g. ECONNREFUSED) — never host paths/stacks.
-    const cause = (error as { cause?: { code?: unknown } } | null)?.cause;
-    const code = cause && typeof cause.code === "string" ? cause.code : undefined;
+    const cause = (error as { code?: unknown; cause?: { code?: unknown } } | null);
+    const directCode = cause && typeof cause.code === "string" ? cause.code : undefined;
+    const nestedCode =
+      cause?.cause && typeof cause.cause.code === "string" ? cause.cause.code : undefined;
+    const code = directCode ?? nestedCode;
     return new HttpError(
       "HTTP_NETWORK_ERROR",
       code ? `Network request failed (${code})` : "Network request failed",
     );
   }
+}
+
+function makePinnedLookup(pinned: PinnedAddress): http.RequestOptions["lookup"] {
+  return ((
+    _hostname: string,
+    options: { all?: boolean } | number | ((err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void),
+    callback?: (err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void,
+  ) => {
+    const cb = typeof options === "function" ? options : callback;
+    if (!cb) return;
+    if (typeof options === "object" && options !== null && options.all) {
+      cb(null, [{ address: pinned.address, family: pinned.family }]);
+    } else {
+      cb(null, pinned.address, pinned.family);
+    }
+  }) as http.RequestOptions["lookup"];
+}
+
+function hasHeaderCaseInsensitive(headers: Record<string, string>, lowerName: string): boolean {
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lowerName) return true;
+  }
+  return false;
+}
+
+function stripSensitiveHeaders(headers: Record<string, string>): Record<string, string> {
+  let changed = false;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (CROSS_ORIGIN_STRIP_HEADERS.has(k.toLowerCase())) {
+      changed = true;
+      continue;
+    }
+    out[k] = v;
+  }
+  return changed ? out : headers;
+}
+
+function cloneHttpResponse(res: HttpResponse): HttpResponse {
+  return {
+    status: res.status,
+    statusText: res.statusText,
+    headers: { ...res.headers },
+    url: res.url,
+    body: res.body,
+  };
+}
+
+function parseCacheTtlMs(cacheControl: string | undefined, defaultTtlMs: number): number {
+  if (!cacheControl) return defaultTtlMs;
+  const lower = cacheControl.toLowerCase();
+  if (lower.includes("no-store") || lower.includes("private")) return 0;
+  const match = /(?:^|,)\s*max-age\s*=\s*(\d+)/.exec(lower);
+  if (match?.[1] !== undefined) {
+    const seconds = Number(match[1]);
+    return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0;
+  }
+  return lower.includes("no-cache") ? 0 : defaultTtlMs;
 }
 
 function validateUrl(raw: unknown, maxUrlLength: number): URL {
@@ -479,6 +804,7 @@ function validateHeaders(
   limits: HttpLimits,
 ): Record<string, string> {
   const result: Record<string, string> = {};
+  const seenLower = new Set<string>();
   let count = 0;
   for (const [name, value] of Object.entries(headers)) {
     count += 1;
@@ -517,7 +843,8 @@ function validateHeaders(
     }
     // First occurrence wins for duplicate (case-insensitive) names.
     const lower = name.toLowerCase();
-    if (!Object.keys(result).some((k) => k.toLowerCase() === lower)) {
+    if (!seenLower.has(lower)) {
+      seenLower.add(lower);
       result[name] = value;
     }
   }
@@ -554,8 +881,21 @@ function clampNonNegative(
   return Math.min(Math.floor(value), cap);
 }
 
-async function readBoundedResponse(
-  response: Response,
+function collectNodeHeaders(headers: http.IncomingHttpHeaders): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [key, raw] of Object.entries(headers)) {
+    if (key === "__proto__" || raw === undefined) continue;
+    const value = Array.isArray(raw) ? raw.join(", ") : raw;
+    result[key] = Object.hasOwn(result, key) ? `${result[key]}, ${value}` : value;
+  }
+  return result;
+}
+
+async function readBoundedNodeResponse(
+  res: IncomingMessage,
+  status: number,
+  statusText: string,
+  headers: Record<string, string>,
   finalUrl: URL,
   effective: EffectiveRequest,
   controller: AbortController,
@@ -563,33 +903,145 @@ async function readBoundedResponse(
 ): Promise<HttpResponse> {
   const maxResponseBytes = effective.maxResponseBytes;
 
-  // Fast path: a declared Content-Length above the limit fails immediately.
-  const declared = Number(response.headers.get("content-length"));
+  // Fast path: declared Content-Length above the limit fails immediately.
+  const declared = Number(headers["content-length"]);
   if (Number.isFinite(declared) && declared > maxResponseBytes) {
-    await discardResponseBody(response);
+    res.destroy();
     throw new HttpError(
       "HTTP_RESPONSE_TOO_LARGE",
       `HTTP response exceeds the maximum of ${maxResponseBytes} bytes`,
     );
   }
 
-  const chunks: Uint8Array[] = [];
+  const encoding = (headers["content-encoding"] ?? "").split(",")[0]?.trim().toLowerCase();
+  let stream: Duplex | IncomingMessage = res;
+  let decompressor: Duplex | null = null;
+  if (encoding === "gzip" || encoding === "x-gzip") {
+    decompressor = createGunzip();
+  } else if (encoding === "deflate") {
+    decompressor = createInflate();
+  } else if (encoding === "br") {
+    decompressor = createBrotliDecompress();
+  }
+  if (decompressor !== null) {
+    res.on("error", (err) => decompressor?.destroy(err));
+    stream = res.pipe(decompressor);
+  }
+
+  const chunks: Buffer[] = [];
   let total = 0;
   let overflow = false;
   let readError: unknown = null;
 
+  const onAbort = () => {
+    decompressor?.destroy();
+    res.destroy();
+  };
+  if (controller.signal.aborted) {
+    onAbort();
+  } else {
+    controller.signal.addEventListener("abort", onAbort, { once: true });
+  }
+
+  try {
+    for await (const chunk of stream) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+      total += buf.byteLength;
+      if (total > maxResponseBytes) {
+        overflow = true;
+        state.reason = "too-large";
+        controller.abort();
+        decompressor?.destroy();
+        res.destroy();
+        break;
+      }
+      chunks.push(buf);
+    }
+  } catch (error) {
+    readError = error;
+  } finally {
+    controller.signal.removeEventListener("abort", onAbort);
+  }
+
+  if (overflow || state.reason === "too-large") {
+    throw new HttpError(
+      "HTTP_RESPONSE_TOO_LARGE",
+      `HTTP response exceeds the maximum of ${maxResponseBytes} bytes`,
+    );
+  }
+  if (state.reason === "timeout") {
+    throw new HttpError("HTTP_TIMEOUT", `HTTP request timed out after ${effective.timeoutMs} ms`);
+  }
+  if (state.reason === "external") {
+    throw new HttpError("HTTP_ABORTED", "HTTP request was aborted by the engine");
+  }
+  if (readError !== null) {
+    const errObj = readError as { code?: unknown; cause?: { code?: unknown } } | null;
+    const code =
+      (errObj && typeof errObj.code === "string" ? errObj.code : undefined) ??
+      (errObj?.cause && typeof errObj.cause.code === "string" ? errObj.cause.code : undefined);
+    throw new HttpError(
+      "HTTP_NETWORK_ERROR",
+      code
+        ? `Network request failed while reading the response (${code})`
+        : "Network request failed while reading the response",
+    );
+  }
+
+  return {
+    status,
+    statusText,
+    headers,
+    url: finalUrl.toString(),
+    body: Buffer.concat(chunks, total).toString("utf8"),
+  };
+}
+
+function collectFetchHeaders(headers: Headers): Record<string, string> {
+  const result: Record<string, string> = {};
+  headers.forEach((value, key) => {
+    if (key === "__proto__") return;
+    result[key] = Object.hasOwn(result, key) ? `${result[key]}, ${value}` : value;
+  });
+  return result;
+}
+
+async function discardFetchBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // Already closed/aborted.
+  }
+}
+
+async function readBoundedFetchResponse(
+  response: Response,
+  finalUrl: URL,
+  effective: EffectiveRequest,
+  controller: AbortController,
+  state: AbortState,
+): Promise<HttpResponse> {
+  const maxResponseBytes = effective.maxResponseBytes;
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxResponseBytes) {
+    await discardFetchBody(response);
+    throw new HttpError(
+      "HTTP_RESPONSE_TOO_LARGE",
+      `HTTP response exceeds the maximum of ${maxResponseBytes} bytes`,
+    );
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let overflow = false;
+  let readError: unknown = null;
   if (response.body !== null) {
     const reader = response.body.getReader();
     try {
       for (;;) {
         const { done, value } = await reader.read();
-        if (done) {
-          break;
-        }
+        if (done) break;
         total += value.byteLength;
         if (total > maxResponseBytes) {
-          // Stop immediately: abort the request and never pass the
-          // oversized body anywhere.
           overflow = true;
           state.reason = "too-large";
           controller.abort();
@@ -601,7 +1053,6 @@ async function readBoundedResponse(
       readError = error;
     }
   }
-
   if (overflow || state.reason === "too-large") {
     throw new HttpError(
       "HTTP_RESPONSE_TOO_LARGE",
@@ -619,51 +1070,18 @@ async function readBoundedResponse(
     const code = cause && typeof cause.code === "string" ? cause.code : undefined;
     throw new HttpError(
       "HTTP_NETWORK_ERROR",
-      code ? `Network request failed while reading the response (${code})` : "Network request failed while reading the response",
+      code
+        ? `Network request failed while reading the response (${code})`
+        : "Network request failed while reading the response",
     );
   }
-
-  const body = Buffer.concat(chunks, total).toString("utf8");
-
   return {
     status: response.status,
     statusText: response.statusText,
-    headers: collectHeaders(response.headers),
+    headers: collectFetchHeaders(response.headers),
     url: finalUrl.toString(),
-    body,
+    body: Buffer.concat(chunks, total).toString("utf8"),
   };
-}
-
-function collectHeaders(headers: Headers): Record<string, string> {
-  const result: Record<string, string> = {};
-  headers.forEach((value, key) => {
-    // `__proto__` must never be assigned: on a plain object the
-    // assignment goes through the prototype setter instead of creating
-    // an own property, so it would either be silently dropped or (with an
-    // object value) alter `result`'s prototype. Response header names are
-    // server-controlled, so treat this one as hostile.
-    if (key === "__proto__") {
-      return;
-    }
-    // Duplicate detection MUST use own properties. `key in result` also
-    // matches inherited Object.prototype members ("constructor",
-    // "toString", "valueOf", ...), which would both corrupt the value and
-    // leak host function source text into guest-visible data — e.g. a
-    // server-sent `constructor: X` header used to produce
-    // "function Object() { [native code] }, X".
-    result[key] = Object.hasOwn(result, key)
-      ? `${result[key]}, ${value}`
-      : value;
-  });
-  return result;
-}
-
-async function discardResponseBody(response: Response): Promise<void> {
-  try {
-    await response.body?.cancel();
-  } catch {
-    // Already closed/aborted — nothing to do.
-  }
 }
 
 function truncate(value: string, max = 120): string {

@@ -1,0 +1,9 @@
+[
+  { "host": "example.com", "pattern": "example.com", "match": true },
+  { "host": "cdn.example.com", "pattern": "example.com", "match": true },
+  { "host": "evil-example.com", "pattern": "example.com", "match": false },
+  { "host": "example.com", "pattern": "*.example.com", "match": false },
+  { "host": "sub.example.com", "pattern": "*.example.com", "match": true },
+  { "host": "EXAMPLE.COM.", "pattern": "example.com", "match": true },
+  { "host": "anything.test", "pattern": "invalid/pattern", "match": false }
+]
