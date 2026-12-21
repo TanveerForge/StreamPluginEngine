@@ -41,7 +41,7 @@ jobs:
           npm pack --dry-run
           tar -czf dist.tgz dist/ conformance/ LICENSE README.md ARCHITECTURE.md CHANGELOG.md INTEGRATION.md SECURITY.md
           sha256sum dist.tgz > dist.tgz.sha256
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: |
             dist.tgz
