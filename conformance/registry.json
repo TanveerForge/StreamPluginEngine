@@ -1,0 +1,78 @@
+{
+  "semver": [
+    { "a": "1.0.0", "b": "1.0.0", "expected": 0 },
+    { "a": "1.0.0-alpha.1", "b": "1.0.0-alpha.2", "expected": -1 },
+    { "a": "1.0.0-alpha.2", "b": "1.0.0-alpha.10", "expected": -1 },
+    { "a": "1.0.0-rc.1", "b": "1.0.0", "expected": -1 },
+    { "a": "2.0.0", "b": "1.9.9", "expected": 1 },
+    { "a": "1.0.0-1", "b": "1.0.0-alpha", "expected": -1 },
+    { "a": "1.0.0+build.1", "b": "1.0.0+build.2", "expected": 0 }
+  ],
+  "feeds": [
+    {
+      "name": "valid feed with manifestSha256 and files",
+      "input": {
+        "format": "stream-plugin-engine-registry",
+        "version": 1,
+        "plugins": [
+          {
+            "id": "demo.pkg",
+            "version": "1.0.0",
+            "url": "https://cdn.example/demo/plugin.js",
+            "manifestUrl": "https://cdn.example/demo/manifest.json",
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "manifestSha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "files": [
+              {
+                "path": "lib/helper.js",
+                "url": "https://cdn.example/demo/lib/helper.js",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              }
+            ]
+          }
+        ]
+      },
+      "ok": true
+    },
+    {
+      "name": "reject missing sha256",
+      "input": {
+        "format": "stream-plugin-engine-registry",
+        "version": 1,
+        "plugins": [
+          {
+            "id": "demo.nohash",
+            "version": "1.0.0",
+            "url": "https://cdn.example/demo/plugin.js",
+            "manifestUrl": "https://cdn.example/demo/manifest.json"
+          }
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "reject traversal in files path",
+      "input": {
+        "format": "stream-plugin-engine-registry",
+        "version": 1,
+        "plugins": [
+          {
+            "id": "demo.trav",
+            "version": "1.0.0",
+            "url": "https://cdn.example/demo/plugin.js",
+            "manifestUrl": "https://cdn.example/demo/manifest.json",
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "files": [
+              {
+                "path": "../evil.js",
+                "url": "https://cdn.example/demo/evil.js",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              }
+            ]
+          }
+        ]
+      },
+      "ok": false
+    }
+  ]
+}

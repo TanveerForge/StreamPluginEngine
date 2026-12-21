@@ -1,0 +1,21 @@
+{
+  "keys": [
+    { "key": "baseUrl", "valid": true },
+    { "key": "cache.v2_beta-1", "valid": true },
+    { "key": "", "valid": false },
+    { "key": "_leading", "valid": false },
+    { "key": "__proto__", "valid": false },
+    { "key": "constructor", "valid": false },
+    { "key": "prototype", "valid": false },
+    { "key": "bad key", "valid": false },
+    { "key": "a/b", "valid": false }
+  ],
+  "values": [
+    { "name": "simple primitive", "value": "ok", "ok": true },
+    { "name": "nested object within depth", "value": { "a": [1, true, null, "x"] }, "ok": true },
+    { "name": "nested prototype key rejected", "valueJson": "{\"a\":{\"__proto__\":{\"polluted\":true}}}", "ok": false, "errorCode": "STORE_INVALID_VALUE" },
+    { "name": "constructor key rejected", "valueJson": "{\"constructor\":1}", "ok": false, "errorCode": "STORE_INVALID_VALUE" },
+    { "name": "depth over 8 rejected", "depth": 10, "ok": false, "errorCode": "STORE_INVALID_VALUE" },
+    { "name": "value over 4096 bytes rejected", "repeatChar": "x", "repeatCount": 4200, "ok": false, "errorCode": "STORE_INVALID_VALUE" }
+  ]
+}

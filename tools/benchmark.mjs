@@ -31,8 +31,22 @@ const distSrc = path.join(repoRoot, "dist", "src");
 
 const { PluginRuntime } = await import(path.join(distSrc, "runtime.js"));
 const { HttpClient } = await import(path.join(distSrc, "http.js"));
-const { parseHtml, selectHtml, extractHtml } = await import(path.join(distSrc, "phase5.js"));
+const { parseHtml, selectHtml, extractHtml } = await import(path.join(distSrc, "parsing.js"));
 const { normalizeSourceResults } = await import(path.join(distSrc, "results.js"));
+const {
+  aesCbcDecrypt,
+  aesCbcEncrypt,
+  hexDecode,
+  parseMpd,
+  pbkdf2Sha256,
+  srtToVtt,
+  utf8ToBytes,
+} = await import(path.join(distSrc, "sdk.js"));
+const {
+  nativeAesCbcDecryptHex,
+  nativeAesCbcEncryptHex,
+  nativePbkdf2Sha256Hex,
+} = await import(path.join(distSrc, "crypto-host.js"));
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -227,6 +241,20 @@ const BENCH_PLUGIN_V2 = BENCH_PLUGIN
     const doc = ctx.html.parse(HTML);
     const els = ctx.html.select(doc, "article.item");
     return els.map((el) => ctx.html.extract(el)).length;
+  },
+  htmlSelectOne(ctx) {
+    const doc = ctx.html.parse(HTML);
+    return ctx.html.selectOne(doc, "article.item a.link");
+  },
+  htmlExtractMany(ctx) {
+    const doc = ctx.html.parse(HTML);
+    const els = ctx.html.select(doc, "article.item a.link");
+    return ctx.html.extractMany(els, ["text", "href"]).length;
+  },
+  htmlTextAttr(ctx) {
+    const doc = ctx.html.parse(HTML);
+    const el = ctx.html.selectOne(doc, "article.item a.link");
+    return ctx.html.text(el) + ctx.html.attr(el, "href");
   },`,
   );
 
@@ -335,8 +363,29 @@ const execV2 = (operation, args = []) => async () => {
 };
 await bench("guest: context.html.parse  [v2 handles]", execV2("htmlParse"), { iterations: 300, warmup: 30 });
 await bench("guest: context.html.select [v2 handles]", execV2("htmlSelect"), { iterations: 300, warmup: 30 });
+await bench("guest: context.html.selectOne [v2 handles]", execV2("htmlSelectOne"), { iterations: 300, warmup: 30 });
 await bench("guest: context.html.extract x20 [v2 handles]", execV2("htmlExtract"), { iterations: 200, warmup: 20 });
+await bench("guest: context.html.extractMany x20 [text,href]", execV2("htmlExtractMany"), { iterations: 300, warmup: 30 });
+await bench("guest: context.html.text + attr [v2 handles]", execV2("htmlTextAttr"), { iterations: 300, warmup: 30 });
 report("Guest-side, html API v2 — only handles cross the Wasm boundary (apiVersion 2)");
+
+// --- Pure-JS SDK + PluginPool ---------------------------------------------
+{
+  const { parseM3u8, sha256HexPure } = await import(path.join(distSrc, "sdk.js"));
+  const { PluginPool } = await import(path.join(distSrc, "runtime.js"));
+  const sampleM3u8 =
+    '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English",LANGUAGE="en",URI="en.m3u8"\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\n1080/index.m3u8\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n720/index.m3u8\n';
+  const shaPayload = "a".repeat(256);
+  await bench("sdk: parseM3u8 (master playlist)", () => parseM3u8(sampleM3u8, "https://cdn.example/v/master.m3u8"), { iterations: 1000, warmup: 50 });
+  await bench("sdk: sha256HexPure (256 B)", () => sha256HexPure(shaPayload), { iterations: 1000, warmup: 50 });
+  const pool = new PluginPool(runtimeV2, { maxLoadedPlugins: 4 });
+  await pool.execute(fixtureV2.plugin, "noop");
+  await bench("pool: PluginPool.execute (warm hit)", () => pool.execute(fixtureV2.plugin, "noop"), { iterations: 300, warmup: 30 });
+  report("Pure-JS SDK & PluginPool");
+  pool.clear();
+}
 
 // --- context.store --------------------------------------------------------
 // The design claim: reads never cross the Wasm boundary. These numbers are
@@ -509,7 +558,46 @@ await bench("host: HttpClient.request (loopback)", async () => {
   const res = await client.request(localUrl, { timeoutMs: 10_000 });
   if (res.status !== 200) throw new Error("unexpected status");
 }, { iterations: 100, warmup: 10 });
+const cachedClient = new HttpClient({
+  network: { allowPrivateNetwork: true },
+  cache: { enabled: true, defaultTtlMs: 30_000 },
+});
+await cachedClient.request(localUrl, {}, undefined, { cacheScope: "bench" });
+await bench("host: HttpClient.request (cached GET hit)", async () => {
+  const res = await cachedClient.request(localUrl, {}, undefined, { cacheScope: "bench" });
+  if (res.status !== 200) throw new Error("unexpected status");
+}, { iterations: 500, warmup: 30 });
+client.destroy();
+cachedClient.destroy();
 report("HTTP (local loopback fixture — relative only, machine-dependent)");
+
+// --- Crypto offload comparison (pure-JS vs opt-in OpenSSL host) ------------
+const benchKeyHex = "000102030405060708090a0b0c0d0e0f";
+const benchIvHex = "101112131415161718191a1b1c1d1e1f";
+const benchKey = hexDecode(benchKeyHex);
+const benchIv = hexDecode(benchIvHex);
+const benchPlaintext = "StreamPluginEngine benchmark payload ".repeat(16);
+const benchPlainBytes = utf8ToBytes(benchPlaintext);
+await bench("crypto: pure-JS AES-128-CBC enc+dec (592 B)", () => {
+  const ct = aesCbcEncrypt(benchKey, benchIv, benchPlainBytes);
+  return aesCbcDecrypt(benchKey, benchIv, ct).length;
+}, { iterations: 200, warmup: 20 });
+await bench("crypto: native OpenSSL AES-128-CBC enc+dec (592 B)", () => {
+  const ct = nativeAesCbcEncryptHex(benchKeyHex, benchIvHex, benchPlaintext);
+  return nativeAesCbcDecryptHex(benchKeyHex, benchIvHex, ct).length;
+}, { iterations: 200, warmup: 20 });
+await bench("crypto: pure-JS PBKDF2-SHA-256 (1000 iter)", () =>
+  pbkdf2Sha256("password", "salt", 1000, 32), { iterations: 20, warmup: 3 });
+await bench("crypto: native OpenSSL PBKDF2-SHA-256 (1000 iter)", () =>
+  nativePbkdf2Sha256Hex("password", "salt", 1000, 32), { iterations: 20, warmup: 3 });
+report("Crypto (pure-JS vs opt-in OpenSSL host offload)");
+
+// --- Media manifest & subtitle helpers -------------------------------------
+const benchMpd = `<MPD type="static" mediaPresentationDuration="PT1H"><BaseURL>https://cdn.example/vod/</BaseURL><Period><AdaptationSet contentType="video" mimeType="video/mp4"><Representation id="v1" bandwidth="5000000" width="1920" height="1080" codecs="avc1.640028"/><Representation id="v2" bandwidth="2500000" width="1280" height="720" codecs="avc1.4d401f"/></AdaptationSet><AdaptationSet contentType="audio" lang="en" mimeType="audio/mp4"><Representation id="a1" bandwidth="128000"/></AdaptationSet></Period></MPD>`;
+const benchSrt = Array.from({ length: 50 }, (_, i) => `${i + 1}\n00:00:${String(i).padStart(2, "0")},000 --> 00:00:${String(i).padStart(2, "0")},900\nLine ${i + 1}`).join("\n\n");
+await bench("sdk: parseMpd (DASH manifest)", () => parseMpd(benchMpd).video.length, { iterations: 1000, warmup: 50 });
+await bench("sdk: srtToVtt (50 cues)", () => srtToVtt(benchSrt).length, { iterations: 500, warmup: 30 });
+report("Media SDK (DASH MPD + WebVTT conversion)");
 
 // --- Cleanup ---------------------------------------------------------------
 runtime.shutdown();

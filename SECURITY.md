@@ -40,7 +40,15 @@ keep every failure **structured, bounded, and invisible to the guest**.
 | Persisted plugin data | Treated as untrusted on the way back IN: every entry is re-validated at load and dropped if invalid (bad key, oversized, forbidden key, wrong type), so a hand-edited or corrupted store cannot inject state |
 | Store writes from the guest | Validated host-side: key pattern, JSON-serializable value, size/depth/count quotas, prototype-polluting names refused as keys and anywhere in a value, guest functions refused (they would otherwise be stored as source text) |
 | Unbounded storage growth | Quotas per plugin (256 keys, 4 KiB per value, 64 KiB total) enforced before a write lands |
-| Registry installs | The feed is untrusted: sha256 is REQUIRED, the downloaded bytes must match it, and the manifest must agree on id + version — all verified before anything is written. Installs are staged and renamed, so a partial plugin directory can never be executed. Registry fetches use the same `HttpClient` policy as plugin HTTP |
+| Registry installs | The feed is untrusted: sha256 is REQUIRED, optional `manifestSha256` and per-file `files[].sha256` lock manifest/assets, `entry` colliding with `manifest.json` is rejected, and `apiVersion` + id + version must match the feed — all verified before anything is written. Installs are staged and renamed atomically with backup-and-rollback on overwrite. Registry fetches use the same `HttpClient` policy as plugin HTTP |
+| Symlink confinement | `PluginLoader.loadPlugin()`, `PluginRuntime.loadPluginModule()`, and `spe dev` / `spe pack --files` verify `realpath` containment inside the plugin directory, rejecting symlink escapes to host files |
+| DNS pinning & redirect safety | In production, `HttpClient` pins validated IPs directly on pooled `node:http`/`node:https` sockets (closing DNS-rebinding TOCTOU while keeping TLS SNI and `Host` exact), caps decompressed `gzip`/`deflate`/`br` bodies at `maxResponseBytes`, rejects malformed redirect `Location` headers with `HTTP_INVALID_URL`, strips `Authorization`/`Cookie`/`Proxy-Authorization` across cross-origin redirects, strips `Content-Length`/`Content-Type`/`Content-Encoding` on `POST`→`GET` redirects, and excludes `Set-Cookie` and `Vary: *` from the opt-in GET cache |
+| Nested store functions & quotas | `context.store.set()` rejects both top-level and nested guest functions (preventing silent source-text stringification), and tracks exact UTF-8 byte quotas incrementally |
+| Opt-in native crypto (`context.crypto`) | Disabled by default (`enableNativeCrypto: false`) so default sandbox surface stays unchanged; when enabled, `src/crypto-host.ts` enforces strict key/IV/input-byte (1 MiB) and PBKDF2 iteration (100,000) / output-length (128 B) caps, strict PKCS#7 validation, and engine-authored `CRYPTO_*` error codes |
+| Compatibility adapters (`src/compat.ts`) | Zero-I/O adapters for Stremio, Vega, and Nuvio formats drop non-`http(s)` stream URLs and route every output through `validateManifest()` and `normalizeSourceResults()`; Stremio manifests pin `domains` strictly to the add-on origin |
+| Collection fan-out (`PluginRegistry.loadCollection`) | Caps repositories per collection (`64`), validates every feed independently, deduplicates by highest semver, and isolates failing repos without crashing |
+| Conditional & ranged settings | `validateManifest()` enforces `min <= max`, `step > 0`, `default` within bounds, declared `visibleWhen` targets, type equality, and acyclicity; `context.store.set()` rejects out-of-range numeric writes |
+| Atomic file persistence (`src/store-file.ts`) | `FileStoreBackend` validates `pluginId` strictly (no slashes, `..`, or path escapes), caps file read/write size, writes via temp-file + `rename`, and drops corrupt or non-object JSON safely |
 | `mirrors` (declared alternate hosts) | Join the enforced allowlist beside `domains`; a `mirror`-typed setting can only hold a declared mirror, refused at write time |
 | Playback headers on results | Validated like request headers (token names, no CR/LF/NUL, bounded length/count) and a denylist of hop-by-hop / request-forging names is dropped — `host`, `connection`, `content-length`, `transfer-encoding`, `upgrade`, `keep-alive`, `te`, `trailer`, `proxy-connection` — because an application hands these to a player |
 | Unbounded request fan-out inside one plugin | `http.maxInFlightPerPlugin` (default 8) returns `HTTP_TOO_MANY_REQUESTS` for the surplus instead of opening more sockets |
@@ -57,11 +65,6 @@ keep every failure **structured, bounded, and invisible to the guest**.
   boundary, or in this engine's host bridge is outside the sandbox's reach.
   Treat OS-level sandboxing (separate user, container, seccomp, VM) as a
   requirement when running third-party plugins.
-- **DNS rebinding (TOCTOU) is not fully closed.** The policy resolves DNS to
-  decide and the request resolves DNS again to connect; a hostile
-  authoritative server can answer differently the second time. Closing this
-  needs connection-level address pinning. Deployments running untrusted
-  plugins should add OS/network-level egress controls.
 - **No defence against malicious content that is legal to fetch.** The
   engine performs plain HTTP and does not implement CAPTCHA solving,
   Cloudflare/DRM/authentication bypass, or any other circumvention — by
@@ -69,10 +72,16 @@ keep every failure **structured, bounded, and invisible to the guest**.
 - **No signature or provenance checking of plugin code.** Anything dropped
   into the plugins directory runs (subject to the above). Install-path trust
   and provenance are the application's responsibility.
-- **No per-plugin in-flight request cap or global scheduler yet.** One
-  operation per plugin is serialized, and each operation's requests are
-  aborted when it ends, but a plugin can still issue many requests inside
-  one operation (bounded only by the operation deadline).
+- **No global cross-plugin HTTP scheduler yet.** `http.maxInFlightPerPlugin`
+  (default 8) caps concurrent requests *per plugin*, and `PluginCoordinator`
+  bounds concurrent plugins (`concurrency`, default 4), but there is not yet
+  a single global cross-plugin socket queue beyond the pooled agents'
+  `maxSockets: 64`.
+- **Custom `globalThis.fetch` overrides bypass IP pinning.** When a caller
+  or test monkey-patches `globalThis.fetch`, `HttpClient` routes through it
+  for compatibility (still enforcing domain, SSRF, header-stripping, and
+  body-cap gates). Production callers using Node's built-in transport get
+  connection-level IP pinning via `node:http`/`node:https`.
 
 ## Recommended host configuration
 

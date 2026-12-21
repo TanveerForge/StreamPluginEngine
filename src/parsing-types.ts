@@ -1,8 +1,8 @@
 /**
- * Phase 5 parsing API types (the guest-facing context surface).
+ * JSON and HTML parsing API types (the guest-facing context surface).
  *
  * Error contract — structured `{ code, message }` objects, never host
- * stack traces (see PHASE5_ERROR_CODES in src/phase5.ts):
+ * stack traces (see PARSING_ERROR_CODES in src/parsing.ts):
  * - `context.json.parse` / `context.json.stringify` are SYNCHRONOUS and
  *   THROW a structured error object on failure — catch it in the plugin.
  * - `context.html.parse` / `select` / `extract` return their value
@@ -138,4 +138,23 @@ export interface PluginHtml2 {
     innerHTML: string;
     outerHTML: string;
   };
+  /**
+   * Select the FIRST element matching a CSS selector inside a document
+   * or element handle. Returns `null` when nothing matches. Stops at
+   * the first match without allocating a handle array.
+   */
+  selectOne(documentHandle: number, selector: string): number | null;
+  /**
+   * Extract info for many element handles in ONE boundary crossing.
+   * When `fields` is provided (e.g. `["text", "href"]`), unrequested
+   * expensive fields (`innerHTML`, `outerHTML`) are skipped entirely.
+   */
+  extractMany(
+    elementHandles: readonly number[],
+    fields?: readonly string[],
+  ): Array<Record<string, unknown>>;
+  /** Normalized descendant text of an element handle (skips serialization). */
+  text(elementHandle: number): string;
+  /** Read a single attribute value from an element handle (or `undefined`). */
+  attr(elementHandle: number, name: string): string | undefined;
 }

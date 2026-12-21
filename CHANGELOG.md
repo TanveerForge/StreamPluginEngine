@@ -6,6 +6,100 @@ project follows [semantic versioning](https://semver.org/spec/v2.0.0.html).
 While the version is `0.x`, the plugin contract may still change; the
 engine reports the contract revision it implements as `ENGINE_API_VERSION`.
 
+## [Unreleased] — `perf/faster-engine`
+
+### Added
+
+- **v2 DOM batch helpers:** `selectOne`, `extractMany(handles, fields?)`,
+  `text`, and `attr` backed by a compiled selector LRU cache.
+- **IP-pinned HTTP + opt-in caching:** `DnsCache`, pooled keep-alive
+  `node:http`/`node:https` agents pinning validated IPs (preserving TLS SNI
+  and `Host`), capped `gzip`/`deflate`/`br` decompression, cross-origin
+  redirect `Authorization`/`Cookie`/`Proxy-Authorization` stripping, and
+  opt-in per-plugin GET cache + singleflight dedup.
+- **Runtime & pooling:** in-flight `AbortSignal` cancellation,
+  `ExecutionTrace` (`{ trace: true }`), `PluginPool` (lazy load +
+  idle-LRU eviction), frozen cached `context.json`, direct guest value
+  transfers, zero double-parse `http.getJson()`, and per-call in-guest
+  `context.store` read cache.
+- **Coordinator:** `collectSourcesStream()` progressive fan-out with
+  `softTimeoutMs`, `rankSources()`/`scoreSource()`,
+  `PluginReliabilityTracker`, `MirrorHealthTracker`, and opt-in
+  `probeTopSources()`.
+- **Manifest, results & registry:** `providers[]` multi-feed manifests,
+  `MediaRequest`, rich playback metadata (`isDownload`, `bitrate`, `codec`,
+  `hdr`, `audioLanguages`, `sizeBytes`, `skipTimings`), `manifestSha256`,
+  multi-file `files[]` bundles, `createRegistryEntry()` (including
+  `files[]`), `fetchMirrorDelta()`, and `PluginRegistry.destroy()`.
+- **Pure-JS SDK & conformance:** `stream-plugin-engine/sdk` (`base64Encode`,
+  `base64Decode`, `sha256HexPure`, `hmacSha256Hex`, `utf8ToBytes`,
+  `bytesToUtf8`, `hexEncode`, `hexDecode`, `constantTimeEqual`,
+  `aesCbcEncrypt`, `aesCbcDecrypt`, `aesCtrCrypt`, `pbkdf2Sha256`,
+  `parseQueryString`, `buildUrl`, RFC 3986 `resolveUrl`, `parseSetCookie`,
+  `parseM3u8`, DASH `parseMpd`, `parseSubtitles`, `srtToVtt`,
+  `createHtmlHelper`) and 9 cross-language JSON suites under
+  `conformance/` (`manifest`, `domains`, `results`, `network`, `store`,
+  `registry`, `sdk`, `compat`, `settings`) verified by
+  `tests/conformance.test.ts`.
+- **Atomic file store (`stream-plugin-engine/store-file`):**
+  `FileStoreBackend` provides crash-safe temp+rename JSON persistence
+  for Node/desktop/CLI hosts with strict `pluginId` filename validation,
+  bounded reads, and corrupt-file recovery (`src/store.ts` stays pure JS
+  with zero `node:*` imports).
+- **Hardened release workflow (`.github/workflows/release.yml`):** runs
+  `typecheck`, `lint`, `test`, verifies all 15 subpath exports and
+  `spe --version`, ships `conformance/`, `INTEGRATION.md`, and
+  `SECURITY.md` in `dist.tgz`, writes `dist.tgz.sha256`, and bumps
+  `softprops/action-gh-release@v2`.
+- **Opt-in OpenSSL host crypto (`stream-plugin-engine/crypto`):**
+  `enableNativeCrypto?: boolean` on `PluginRuntimeOptions` (default
+  `false` so the default sandbox surface is unchanged) exposing
+  bounded AES-128/192/256-CBC/CTR, SHA-256, HMAC-SHA-256,
+  PBKDF2-SHA-256, Base64, and `constantTimeEqual` via `context.crypto`
+  with structured `CRYPTO_*` error codes (**63× faster** AES-CBC,
+  **100× faster** PBKDF2-SHA-256 in `benchmarks/v0.5.0.txt`).
+- **Zero-I/O compat adapters (`stream-plugin-engine/compat`):**
+  `isStremioManifest`, `adaptStremioManifest`,
+  `stremioStreamsToSourceResults`, `stremioMetasToSourceResults`,
+  `adaptVegaStreams`, `adaptVegaSettings`, and `adaptNuvioStreams`
+  routing strictly through `validateManifest()` and
+  `normalizeSourceResults()` (filtering non-`http(s)` URLs so one bad
+  entry never poisons valid streams).
+- **Conditional/ranged settings & multi-repo collections:**
+  `PluginSetting` supports `group`, `placeholder`, `min`, `max`, `step`,
+  and cycle-checked `visibleWhen`, enforced on `store.set()` and
+  evaluated via `resolveVisibleSettings()`. `PluginRegistry` adds
+  `REGISTRY_COLLECTION_FORMAT`/`VERSION`, `validateRegistryCollection()`,
+  parallel error-isolated `loadCollection()`, and rollback-safe
+  `updateAll()`.
+- **`spe` CLI:** `init [--template single|multi]`, `pack --files |
+  --auto-files`, `repo build`, `collection build`, `verify`,
+  `test --trace` (with `expectError`), `dev --files` (realpath-contained
+  multi-file serving + graceful `SIGINT`/`SIGTERM`), `bundle`,
+  `run --store-dir --trace`, `validate` (mirrors/providers/settings +
+  conditional count), `--help`, and `--version`.
+- **Benchmarks:** updated `tools/benchmark.mjs` and checked in
+  `benchmarks/v0.5.0.txt`.
+
+### Fixed
+
+- **Symlink escapes:** `PluginLoader`, `PluginRuntime`, and `spe dev`
+  now verify `realpath` containment inside the plugin directory.
+- **Nested store functions & quotas:** `context.store.set()` rejects
+  nested guest functions and tracks exact UTF-8 byte quotas incrementally.
+- **`POST`→`GET` redirect body headers:** 301/302/303 redirects now strip
+  `Content-Length`, `Content-Type`, and `Content-Encoding` on both native
+  and `fetch`-override transports.
+- **Cache safety:** opt-in GET cache skips responses carrying
+  `Set-Cookie` or `Vary: *`.
+- **`collectSourcesStream` tracker:** records outcomes into
+  `options.reliability` when supplied instead of only `this.reliability`.
+- **CLI validation:** invalid `--port` values fail loudly with exit 1;
+  malformed percent-encoded paths in `spe dev` return HTTP `400`.
+- **Registry integrity & cleanup:** rejects `entry` colliding with
+  `manifest.json`, performs rollback-safe overwrites, and closes owned
+  keep-alive sockets via `PluginRegistry.destroy()`.
+
 ## [0.5.0] — 2026-10-04
 
 ### Changed

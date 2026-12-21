@@ -237,7 +237,7 @@ turn HTTP responses into structured data; the engine — not the plugin —
 owns all parsing.
 
 - **`context.json` (guest-side).** A small static engine-authored source
-  (`PHASE5_JSON_GUEST_SOURCE` in `src/phase5.ts`) is evaluated into the
+  (`JSON_GUEST_SOURCE` / `PHASE5_JSON_GUEST_SOURCE` in `src/parsing.ts`) is evaluated into the
   guest once per operation. It wraps the guest's native JSON, so no value
   crosses the Wasm boundary for JSON work: `parse(text)` never evaluates
   code, and `stringify(value)` reports circular structures as a structured
@@ -434,7 +434,7 @@ network surface. The granted set is exposed host-side as
 applied where it actually bites: at the boundary where the host builds the
 guest's context, not as a runtime check inside the guest.
 
-**3. Plugin API versioning.** `ENGINE_API_VERSION` (currently 1) names the
+**3. Plugin API versioning.** `ENGINE_API_VERSION` (currently 2) names the
 plugin↔engine contract (context surface + capability semantics).
 `validateManifest` rejects a manifest whose `apiVersion` exceeds it, so an
 incompatible plugin fails at validation with a clear message instead of
@@ -592,6 +592,46 @@ through the same `HttpClient` the plugins use, so host policy applies.
 existing plugins are unaffected and the version gate keeps meaning "needs
 a contract this engine does not implement"), and the same permission,
 domain, SSRF, timeout, memory and result limits.
+
+### v0.5.0 + `perf/faster-engine` — Speed, hardening, SDK, conformance & tooling
+
+No new runtime phase (`ENGINE_PHASE` stays 6, `ENGINE_API_VERSION` stays 2):
+
+- **Fast paths:** v2 DOM handle batch helpers (`selectOne`, `extractMany`,
+  `text`, `attr`) with compiled selector LRU cache; direct guest value
+  transfers; frozen cached `context.json`; zero double-parse for
+  `http.getJson()`; per-call in-guest `context.store` read cache + nested
+  function rejection; `PluginPool` (lazy load + idle-LRU eviction).
+- **Network hardening:** pooled `node:http`/`node:https` agents with
+  connection-level IP pinning via `DnsCache` (closing DNS-rebinding TOCTOU;
+  falls back when `globalThis.fetch` is monkey-patched), capped
+  gzip/deflate/br decompression, cross-origin redirect header stripping,
+  `POST`→`GET` redirect body-header stripping, and opt-in scoped GET
+  cache + singleflight (skipping `Set-Cookie` and `Vary: *`).
+- **Execution & coordination:** in-flight `AbortSignal` cancellation,
+  `ExecutionTrace` (`{ trace: true }`), `collectSourcesStream()` +
+  `softTimeoutMs`, `rankSources()`/`scoreSource()`,
+  `PluginReliabilityTracker`, `MirrorHealthTracker`, and opt-in
+  `probeTopSources()`.
+- **Manifest, results & registry:** `providers[]`, `MediaRequest`, rich
+  `SourceResult` playback metadata (`isDownload`, `bitrate`, `codec`,
+  `hdr`, `audioLanguages`, `sizeBytes`, `skipTimings`), `manifestSha256`,
+  multi-file `files[]` verified bundles, `createRegistryEntry()`,
+  `fetchMirrorDelta()`, `PluginRegistry.destroy()`, and symlink `realpath`
+  confinement in `PluginLoader`/`PluginRuntime`/`spe dev`.
+- **Portability & DX:** pure-JS `src/sdk.ts` (`stream-plugin-engine/sdk`),
+  9 `conformance/*.json` suites verified by `tests/conformance.test.ts`,
+  plus opt-in OpenSSL host crypto (`src/crypto-host.ts`, default `false`),
+  zero-I/O Stremio/Vega/Nuvio adapters (`src/compat.ts`), ranged/conditional
+  settings (`resolveVisibleSettings`/`checkSettingBounds`), multi-repo
+  collections (`loadCollection`/`updateAll`), Cheerio-like `createHtmlHelper`,
+  and `spe` (`init --template multi`, `pack --auto-files`, `repo build`,
+  `collection build`, `verify`, `run --store-dir`), plus pure-JS DASH
+  `parseMpd`, `parseSubtitles`/`srtToVtt`, and atomic `FileStoreBackend`
+  (`src/store-file.ts`),
+  and the `spe` CLI (`list`, `run --trace`, `validate`, `init`,
+  `pack --files`, `test --trace`, `dev --files`, `bundle`, `--help`,
+  `--version`).
 
 ## Planned plugin entry-point types (not implemented)
 

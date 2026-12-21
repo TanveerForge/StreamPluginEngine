@@ -65,6 +65,12 @@ export const RESULT_LIMITS = {
   maxMetadataValueLength: 500,
   /** Maximum serialized (JSON) size of one metadata object, in bytes. */
   maxMetadataBytes: 8 * 1024,
+  /** Maximum length of a codec label (e.g. "hevc", "av1", "h264"). */
+  maxCodecLength: 32,
+  /** Maximum number of audio language tags per result. */
+  maxAudioLanguages: 16,
+  /** Maximum number of skip timing markers per result. */
+  maxSkipTimings: 16,
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -154,6 +160,28 @@ export type SourceResultFormat = (typeof SOURCE_RESULT_FORMATS)[number];
  */
 export type PlaybackHeaders = Record<string, string>;
 
+export const SOURCE_RESULT_HDR_FORMATS = [
+  "sdr",
+  "hdr10",
+  "hdr10+",
+  "dolby-vision",
+  "hlg",
+] as const;
+
+export type SourceResultHdr = (typeof SOURCE_RESULT_HDR_FORMATS)[number];
+
+export const SKIP_TIMING_TYPES = ["intro", "outro", "recap"] as const;
+
+export type SkipTimingType = (typeof SKIP_TIMING_TYPES)[number];
+
+export interface SourceSkipTiming {
+  /** Start offset in seconds (>= 0). */
+  start: number;
+  /** End offset in seconds (> start). */
+  end: number;
+  type: SkipTimingType;
+}
+
 /** A subtitle attached to a result (URL + optional tags). */
 export interface SourceSubtitle {
   url: string;
@@ -199,6 +227,20 @@ export interface SourceResult {
    * application can tell "not live" from "unknown".
    */
   isLive?: boolean;
+  /** True when the URL represents a direct downloadable file (Vega parity). */
+  isDownload?: boolean;
+  /** Estimated stream bitrate in bits per second (positive finite integer). */
+  bitrate?: number;
+  /** Optional video codec hint (e.g. "av1", "hevc", "h264"). */
+  codec?: string;
+  /** Optional dynamic range hint (`sdr`, `hdr10`, `hdr10+`, `dolby-vision`, `hlg`). */
+  hdr?: SourceResultHdr;
+  /** Optional audio language tags (e.g. `["en", "ja"]`). */
+  audioLanguages?: string[];
+  /** Optional file/stream size in bytes (non-negative finite integer). */
+  sizeBytes?: number;
+  /** Optional AniSkip/IntroDB-style skip markers (`intro`, `outro`, `recap`). */
+  skipTimings?: SourceSkipTiming[];
   /**
    * Headers an application needs to FETCH/PLAY `url` (typically
    * `Referer` and `User-Agent`). Validated like request headers — see
@@ -214,16 +256,22 @@ export interface SourceResult {
   metadata: Record<string, string | number | boolean>;
 }
 
+/** O(1) lookup sets matching the exported tuple enums. */
+const SOURCE_RESULT_TYPE_SET: ReadonlySet<string> = new Set(SOURCE_RESULT_TYPES);
+const SOURCE_RESULT_FORMAT_SET: ReadonlySet<string> = new Set(SOURCE_RESULT_FORMATS);
+const SOURCE_RESULT_HDR_SET: ReadonlySet<string> = new Set(SOURCE_RESULT_HDR_FORMATS);
+const SKIP_TIMING_TYPE_SET: ReadonlySet<string> = new Set(SKIP_TIMING_TYPES);
+
 /**
  * Validated (but not yet normalized) result — produced by validateItem.
- * Strings are trimmed and typed, URLs are parsed; normalization applies
- * the final canonical forms and drops invalid optional values.
+ * Strings are trimmed and typed, URLs are canonicalized; normalization
+ * emits the final trusted shape without re-parsing or re-cloning.
  */
 interface ValidatedSourceResult {
   id: string;
   title: string;
   type: SourceResultType;
-  url: URL;
+  url: string;
   source?: string;
   /** Canonical URL string (parsed + protocol-checked during validation). */
   thumbnail?: string;
@@ -231,6 +279,13 @@ interface ValidatedSourceResult {
   language?: string;
   format?: SourceResultFormat;
   isLive?: boolean;
+  isDownload?: boolean;
+  bitrate?: number;
+  codec?: string;
+  hdr?: SourceResultHdr;
+  audioLanguages?: string[];
+  sizeBytes?: number;
+  skipTimings?: SourceSkipTiming[];
   headers?: PlaybackHeaders;
   subtitles: SourceSubtitle[];
   metadata: Record<string, string | number | boolean>;
@@ -425,6 +480,8 @@ function playbackHeaders(
   }
 
   const headers: PlaybackHeaders = {};
+  const seenLower = new Set<string>();
+  let accepted = 0;
   for (const key of keys) {
     const name = key.trim();
     if (
@@ -434,13 +491,15 @@ function playbackHeaders(
     ) {
       continue; // invalid name → dropped
     }
+    const lower = name.toLowerCase();
     if (
       name === "__proto__" ||
       name === "constructor" ||
       name === "prototype" ||
-      FORBIDDEN_HEADER_NAMES.has(name.toLowerCase())
+      FORBIDDEN_HEADER_NAMES.has(lower) ||
+      seenLower.has(lower)
     ) {
-      continue; // unsafe name → dropped
+      continue; // unsafe or duplicate (case-insensitive) name → dropped
     }
     const raw = value[key];
     if (typeof raw !== "string") continue;
@@ -453,10 +512,77 @@ function playbackHeaders(
     ) {
       continue; // invalid value → dropped
     }
+    seenLower.add(lower);
     headers[name] = trimmed;
+    accepted += 1;
   }
 
-  return Object.keys(headers).length > 0 ? headers : undefined;
+  return accepted > 0 ? headers : undefined;
+}
+
+/** OPTIONAL closed-enum HDR format field; unrecognised values are dropped. */
+function optionalHdr(
+  item: Record<string, unknown>,
+  field: string,
+): SourceResultHdr | undefined {
+  const value = item[field];
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase();
+  return SOURCE_RESULT_HDR_SET.has(normalized)
+    ? (normalized as SourceResultHdr)
+    : undefined;
+}
+
+function optionalPositiveInt(
+  item: Record<string, unknown>,
+  field: string,
+  allowZero = false,
+): number | undefined {
+  const value = item[field];
+  if (!isFiniteNumber(value) || !Number.isInteger(value)) return undefined;
+  if (allowZero ? value < 0 : value <= 0) return undefined;
+  return value;
+}
+
+function optionalAudioLanguages(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const limit = Math.min(value.length, RESULT_LIMITS.maxAudioLanguages);
+  for (let i = 0; i < limit; i += 1) {
+    const raw = value[i];
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || trimmed.length > RESULT_LIMITS.maxLanguageLength) continue;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(trimmed);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function optionalSkipTimings(value: unknown): SourceSkipTiming[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: SourceSkipTiming[] = [];
+  const limit = Math.min(value.length, RESULT_LIMITS.maxSkipTimings);
+  for (let i = 0; i < limit; i += 1) {
+    const raw = value[i];
+    if (!isPlainObject(raw)) continue;
+    const { start, end, type } = raw;
+    if (
+      !isFiniteNumber(start) ||
+      !isFiniteNumber(end) ||
+      start < 0 ||
+      end <= start ||
+      typeof type !== "string" ||
+      !SKIP_TIMING_TYPE_SET.has(type)
+    ) {
+      continue;
+    }
+    out.push({ start, end, type: type as SkipTimingType });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 /** OPTIONAL closed-enum format field; unrecognised values are dropped. */
@@ -467,7 +593,7 @@ function optionalFormat(
   const value = item[field];
   if (typeof value !== "string") return undefined;
   const normalized = value.trim().toLowerCase();
-  return (SOURCE_RESULT_FORMATS as readonly string[]).includes(normalized)
+  return SOURCE_RESULT_FORMAT_SET.has(normalized)
     ? (normalized as SourceResultFormat)
     : undefined;
 }
@@ -498,17 +624,14 @@ function validateItem(item: unknown, index: number): ValidatedSourceResult {
     at,
   );
   const type = item.type;
-  if (
-    typeof type !== "string" ||
-    !(SOURCE_RESULT_TYPES as readonly string[]).includes(type)
-  ) {
+  if (typeof type !== "string" || !SOURCE_RESULT_TYPE_SET.has(type)) {
     throw new ResultError(
       "RESULT_INVALID",
       `${at}: field 'type' must be one of: ${SOURCE_RESULT_TYPES.join(", ")}`,
     );
   }
   const urlRaw = requiredString(item, "url", RESULT_LIMITS.maxUrlLength, at);
-  const url = new URL(normalizeUrl(urlRaw, "url", at));
+  const url = normalizeUrl(urlRaw, "url", at);
 
   // Playback metadata for the application's player: format hint and the
   // headers needed to fetch/play the URL. Optional; invalid entries are
@@ -519,6 +642,13 @@ function validateItem(item: unknown, index: number): ValidatedSourceResult {
   // `false` IS preserved, so "the plugin says: not live" stays
   // distinguishable from "the plugin did not say".
   const isLive = typeof item.isLive === "boolean" ? item.isLive : undefined;
+  const isDownload = typeof item.isDownload === "boolean" ? item.isDownload : undefined;
+  const bitrate = optionalPositiveInt(item, "bitrate");
+  const codec = optionalString(item, "codec", RESULT_LIMITS.maxCodecLength);
+  const hdr = optionalHdr(item, "hdr");
+  const audioLanguages = optionalAudioLanguages(item.audioLanguages);
+  const sizeBytes = optionalPositiveInt(item, "sizeBytes", true);
+  const skipTimings = optionalSkipTimings(item.skipTimings);
   const headers = playbackHeaders(item.headers, at, "headers");
 
   // Subtitles: a bounded list; items with invalid URLs are dropped.
@@ -614,9 +744,9 @@ function validateItem(item: unknown, index: number): ValidatedSourceResult {
         );
       }
     }
-    // Serialized-size bound (checked after cleaning so the measured
-    // size is the size that would actually be stored/serialized).
-    if (JSON.stringify(metadata).length > RESULT_LIMITS.maxMetadataBytes) {
+    // Serialized-size bound in UTF-8 bytes (checked after cleaning so the
+    // measured size is the exact byte size that would be stored/serialized).
+    if (Buffer.byteLength(JSON.stringify(metadata), "utf8") > RESULT_LIMITS.maxMetadataBytes) {
       throw new ResultError(
         "RESULT_METADATA_TOO_LARGE",
         `${at}: 'metadata' exceeds ${RESULT_LIMITS.maxMetadataBytes} bytes serialized`,
@@ -635,6 +765,13 @@ function validateItem(item: unknown, index: number): ValidatedSourceResult {
     language: optionalString(item, "language", RESULT_LIMITS.maxLanguageLength),
     format,
     isLive,
+    isDownload,
+    bitrate,
+    codec,
+    hdr,
+    audioLanguages,
+    sizeBytes,
+    skipTimings,
     headers,
     subtitles,
     metadata,
@@ -651,8 +788,8 @@ function toNormalized(validated: ValidatedSourceResult): SourceResult {
     id: validated.id,
     title: validated.title,
     type: validated.type,
-    url: validated.url.toString(),
-    metadata: { ...validated.metadata },
+    url: validated.url,
+    metadata: validated.metadata,
   };
   if (validated.source !== undefined) result.source = validated.source;
   if (validated.thumbnail !== undefined) result.thumbnail = validated.thumbnail;
@@ -660,7 +797,14 @@ function toNormalized(validated: ValidatedSourceResult): SourceResult {
   if (validated.language !== undefined) result.language = validated.language;
   if (validated.format !== undefined) result.format = validated.format;
   if (validated.isLive !== undefined) result.isLive = validated.isLive;
-  if (validated.headers !== undefined) result.headers = { ...validated.headers };
+  if (validated.isDownload !== undefined) result.isDownload = validated.isDownload;
+  if (validated.bitrate !== undefined) result.bitrate = validated.bitrate;
+  if (validated.codec !== undefined) result.codec = validated.codec;
+  if (validated.hdr !== undefined) result.hdr = validated.hdr;
+  if (validated.audioLanguages !== undefined) result.audioLanguages = validated.audioLanguages;
+  if (validated.sizeBytes !== undefined) result.sizeBytes = validated.sizeBytes;
+  if (validated.skipTimings !== undefined) result.skipTimings = validated.skipTimings;
+  if (validated.headers !== undefined) result.headers = validated.headers;
   if (validated.subtitles.length > 0) result.subtitles = validated.subtitles;
   return result;
 }

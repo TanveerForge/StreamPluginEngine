@@ -1,11 +1,11 @@
 /**
  * Core types for plugin manifests, plugins, and validation results.
  *
- * Phase 5: these types describe plugin metadata, the sandboxed execution
- * result types, the controlled HTTP capability contract (Phase 4), and
- * the JSON/HTML parsing capability contract (Phase 5). Plugin code
- * executes inside a QuickJS (Wasm) runtime with a controlled API — see
- * src/runtime.ts, src/http.ts, and src/phase5.ts.
+ * Describes plugin metadata, sandboxed execution result types, the
+ * controlled HTTP capability contract, and the JSON/HTML parsing
+ * capability contract. Plugin code executes inside a QuickJS (Wasm)
+ * runtime with a controlled API — see src/runtime.ts, src/http.ts,
+ * and src/parsing.ts.
  */
 import type {
   HttpLimits,
@@ -13,8 +13,8 @@ import type {
   HttpResponse,
 } from "./http.js";
 import type { AddressResolver, NetworkPolicy } from "./network.js";
-import type { PluginHtml, PluginHtml2, PluginJson } from "./phase5-types.js";
-import type { StoreBackend } from "./store.js";
+import type { PluginHtml, PluginHtml2, PluginJson } from "./parsing-types.js";
+import type { PluginStoreSurface, StoreBackend } from "./store.js";
 
 /**
  * A plugin manifest as declared in `<plugin dir>/manifest.json`.
@@ -36,6 +36,14 @@ import type { StoreBackend } from "./store.js";
  *
  * Version history: 1 = `settings` + `mirrors` (engine 0.4.0).
  */
+/** Conditional visibility rule evaluated by settings UIs. */
+export interface PluginSettingCondition {
+  /** Another setting key declared in the same manifest. */
+  key: string;
+  /** Required value of that setting for this field to be visible. */
+  equals: string | number | boolean;
+}
+
 export interface PluginSetting {
   /** Store key. Same rules as `context.store`: [A-Za-z0-9._-], <= 64. */
   key: string;
@@ -55,6 +63,45 @@ export interface PluginSetting {
   description?: string;
   /** Allowed values for `type: "select"` (2-16 entries). */
   options?: readonly string[];
+  /** Optional UI section/tab grouping label. */
+  group?: string;
+  /** Optional input placeholder hint (for `string`/`number`). */
+  placeholder?: string;
+  /** Minimum value for `type: "number"`. */
+  min?: number;
+  /** Maximum value for `type: "number"`. */
+  max?: number;
+  /** Step increment for `type: "number"` (> 0). */
+  step?: number;
+  /** Show this setting only when another setting matches `equals`. */
+  visibleWhen?: PluginSettingCondition;
+}
+
+export interface PluginSubProvider {
+  /** Sub-provider ID (same pattern as plugin IDs). */
+  id: string;
+  /** Human-readable feed name. */
+  name: string;
+  /** Optional base domain/host (must be valid domain pattern; joins allowlist). */
+  baseUrl?: string;
+  /** Optional mirrors scoped to this sub-provider (must be valid domain patterns). */
+  mirrors?: readonly string[];
+}
+
+/**
+ * Canonical cross-source media query input shared across Nuvio/Stremio/
+ * SkyStream/Vega-style plugins (movies, series, anime).
+ */
+export interface MediaRequest {
+  type: "movie" | "series" | "episode" | "anime";
+  title?: string;
+  year?: number;
+  tmdbId?: string;
+  imdbId?: string;
+  anilistId?: number;
+  malId?: number;
+  season?: number;
+  episode?: number;
 }
 
 export interface PluginManifest {
@@ -113,6 +160,14 @@ export interface PluginManifest {
    * schema for generated UI. See `PluginSetting`.
    */
   settings?: readonly PluginSetting[];
+  /**
+   * Optional sub-provider feeds bundled in this single plugin module
+   * (inspired by SkyStream multi-feed bundles). Each sub-provider shares
+   * the parent QuickJS runtime and HTTP pool while declaring its own ID,
+   * name, and optional domain/mirror entries (all strictly enforced by
+   * the engine's domain allowlist).
+   */
+  providers?: readonly PluginSubProvider[];
 }
 
 /**
@@ -220,8 +275,8 @@ export type KnownCapability = (typeof KNOWN_CAPABILITIES)[number];
  * Plugins may expose any capability names they like (the runtime calls
  * whatever the plugin defines), but adopting these means one application
  * model maps onto all three ecosystems — and onto ours — without a
- * per-provider adapter. `getSources` is the capability
- * `PluginCoordinator.collectSources` fans out over by default.
+ * per-provider adapter. `PluginCoordinator.collectSources` defaults to
+ * `"sources"` (override via `sourcesCapability: "getSources"`).
  */
 export const STANDARD_CAPABILITIES = [
   "home",
@@ -291,6 +346,12 @@ export interface PluginContext {
    * bounded input/node/result limits, structured errors.
    */
   readonly html: PluginHtml;
+  /**
+   * Per-plugin persistent key-value storage (engine 0.4.0+). Reads are
+   * synchronous host-side lookups; writes are validated in place and
+   * persisted once per capability call. Absent when `store: false`.
+   */
+  readonly store: PluginStoreSurface;
 }
 
 /**
@@ -335,14 +396,34 @@ export interface PluginRuntimeError {
   message: string;
 }
 
+/** Optional per-call execution options on `PluginRuntime.execute()`. */
+export interface PluginExecuteOptions {
+  /** Abort this in-flight operation (cancels HTTP and wakes awaits). */
+  signal?: AbortSignal;
+  /** When true, attach execution profiling metrics (`result.trace`). */
+  trace?: boolean;
+}
+
+/** Per-call profiling snapshot emitted when `{ trace: true }` is passed. */
+export interface ExecutionTrace {
+  durationMs: number;
+  httpRequests: number;
+  httpBytes: number;
+  httpTimeMs: number;
+  blockedDomains: number;
+  htmlParses: number;
+  htmlSelects: number;
+  htmlExtracts: number;
+}
+
 /**
  * Consistent result of executing a plugin capability.
  * `value` is JSON-serializable (converted via the runtime's dump).
  * Times are actually measured with the host clock — never fabricated.
  */
 export type PluginExecutionResult =
-  | { success: true; value: unknown; executionTimeMs: number }
-  | { success: false; error: PluginRuntimeError; executionTimeMs: number };
+  | { success: true; value: unknown; executionTimeMs: number; trace?: ExecutionTrace }
+  | { success: false; error: PluginRuntimeError; executionTimeMs: number; trace?: ExecutionTrace };
 
 /** Result of loading a plugin into the runtime. */
 export type PluginLoadResult =
@@ -439,6 +520,21 @@ export interface PluginRuntimeOptions {
      * `0` (or negative) disables the cap — a host decision.
      */
     maxInFlightPerPlugin?: number;
+    /**
+     * TTL (ms) for the host-side DNS cache used to pin validated IPs and
+     * eliminate duplicate lookups. Default 60_000 (0 disables caching).
+     */
+    dnsCacheTtlMs?: number;
+    /**
+     * Optional per-plugin HTTP GET response cache + singleflight dedup.
+     * Disabled by default so tests/callers expecting live hits stay
+     * unaffected.
+     */
+    cache?: {
+      enabled?: boolean;
+      defaultTtlMs?: number;
+      maxEntries?: number;
+    };
   };
   /**
    * Storage behind `context.store`. Defaults to an in-memory backend
@@ -448,4 +544,11 @@ export interface PluginRuntimeOptions {
    * can reach storage only through the validated `context.store` surface.
    */
   storeBackend?: StoreBackend;
+  /**
+   * Opt-in OpenSSL-accelerated `context.crypto` capability (AES-128/192/256
+   * CBC/CTR, SHA-256, HMAC-SHA-256, PBKDF2-SHA-256, Base64, constant-time
+   * compare) with strict input & iteration caps. Default `false` so the
+   * default plugin context surface stays unchanged.
+   */
+  enableNativeCrypto?: boolean;
 }

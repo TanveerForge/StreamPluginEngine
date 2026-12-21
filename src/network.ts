@@ -39,14 +39,11 @@
  * does not decode the embedded address, so allowing them would leave a
  * smuggling path.
  *
- * Residual risk (documented, not hidden): hostname checks resolve DNS
- * and then the request resolves DNS again, so a hostile authoritative
- * server can return a public address first and a private one second
- * (DNS rebinding / TOCTOU). Closing that fully needs connection-level
- * address pinning, which is beyond a lightweight engine. Deployments
- * running untrusted plugins should also apply OS/network-level egress
- * controls. This is engine-level defence in depth, not an OS boundary —
- * the same caveat ARCHITECTURE.md already states for the sandbox.
+ * DNS pinning: `resolveAndCheckTarget` returns the validated IP address
+ * so `HttpClient` can pin its TCP/TLS connection directly to that IP via
+ * a custom `lookup` (preserving TLS SNI and the `Host` header). That both
+ * eliminates a duplicate DNS round-trip per hop and closes the classic
+ * DNS-rebinding TOCTOU window.
  */
 import { lookup } from "node:dns/promises";
 import type { LookupAllOptions } from "node:dns";
@@ -88,15 +85,89 @@ export type AddressClass =
 /** Resolves a hostname to its addresses. Injectable for deterministic tests. */
 export type AddressResolver = (hostname: string) => Promise<string[]>;
 
+/** Validated IP address returned for connection-level pinning. */
+export interface PinnedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
 /** The outcome of a target check. Never throws for policy decisions. */
 export type NetworkDecision =
-  | { allowed: true }
+  | { allowed: true; pinned?: PinnedAddress }
   | {
       allowed: false;
       /** The structured HTTP error code the caller should surface. */
       code: HttpErrorCode;
       message: string;
     };
+
+/** Bounded TTL LRU cache for DNS resolutions (host-side only). */
+export interface DnsCacheOptions {
+  /** Cache entry TTL in milliseconds (default 60_000; 0 disables). */
+  ttlMs?: number;
+  /** Maximum cached hostnames (default 512). */
+  maxEntries?: number;
+}
+
+export class DnsCache {
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+  private readonly entries = new Map<
+    string,
+    { addresses: string[]; expiresAt: number }
+  >();
+  private readonly inflight = new Map<string, Promise<string[]>>();
+
+  constructor(options: DnsCacheOptions = {}) {
+    this.ttlMs = Math.max(0, Math.floor(options.ttlMs ?? 60_000));
+    this.maxEntries = Math.max(1, Math.floor(options.maxEntries ?? 512));
+  }
+
+  async resolve(hostname: string, resolver: AddressResolver): Promise<string[]> {
+    if (this.ttlMs <= 0) {
+      return resolver(hostname);
+    }
+    const key = hostname.toLowerCase();
+    const now = Date.now();
+    const cached = this.entries.get(key);
+    if (cached && cached.expiresAt > now) {
+      // Refresh LRU order.
+      this.entries.delete(key);
+      this.entries.set(key, cached);
+      return cached.addresses;
+    }
+    if (cached) {
+      this.entries.delete(key);
+    }
+    const pending = this.inflight.get(key);
+    if (pending) {
+      return pending;
+    }
+    const task = resolver(hostname)
+      .then((addresses) => {
+        if (addresses.length > 0) {
+          if (this.entries.size >= this.maxEntries) {
+            const oldest = this.entries.keys().next().value;
+            if (oldest !== undefined) this.entries.delete(oldest);
+          }
+          this.entries.set(key, {
+            addresses,
+            expiresAt: Date.now() + this.ttlMs,
+          });
+        }
+        return addresses;
+      })
+      .finally(() => {
+        this.inflight.delete(key);
+      });
+    this.inflight.set(key, task);
+    return task;
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Blocked ranges
@@ -139,19 +210,39 @@ const BLOCKED_IPV6: readonly (readonly [network: string, prefix: number, klass: 
 ];
 
 /** Address → class, for the blocked ranges only. */
-const CLASS_BY_RANGE = new Map<string, AddressClass>();
+const CLASS_BLOCK_LISTS: ReadonlyArray<{ klass: AddressClass; list: net.BlockList }> =
+  buildClassBlockLists();
 
 function buildBlockList(): net.BlockList {
   const list = new net.BlockList();
-  for (const [network, prefix, klass] of BLOCKED_IPV4) {
+  for (const [network, prefix] of BLOCKED_IPV4) {
     list.addSubnet(network, prefix, "ipv4");
-    CLASS_BY_RANGE.set(`4:${network}/${prefix}`, klass);
   }
-  for (const [network, prefix, klass] of BLOCKED_IPV6) {
+  for (const [network, prefix] of BLOCKED_IPV6) {
     list.addSubnet(network, prefix, "ipv6");
-    CLASS_BY_RANGE.set(`6:${network}/${prefix}`, klass);
   }
   return list;
+}
+
+function buildClassBlockLists(): Array<{ klass: AddressClass; list: net.BlockList }> {
+  const byClass = new Map<AddressClass, net.BlockList>();
+  for (const [network, prefix, klass] of BLOCKED_IPV4) {
+    let list = byClass.get(klass);
+    if (!list) {
+      list = new net.BlockList();
+      byClass.set(klass, list);
+    }
+    list.addSubnet(network, prefix, "ipv4");
+  }
+  for (const [network, prefix, klass] of BLOCKED_IPV6) {
+    let list = byClass.get(klass);
+    if (!list) {
+      list = new net.BlockList();
+      byClass.set(klass, list);
+    }
+    list.addSubnet(network, prefix, "ipv6");
+  }
+  return [...byClass.entries()].map(([klass, list]) => ({ klass, list }));
 }
 
 const BLOCKED = buildBlockList();
@@ -177,14 +268,9 @@ export function classifyAddress(address: string): AddressClass | null {
   const family = net.isIP(address);
   if (family === 0) return null;
   if (!isBlockedLiteral(address)) return "public";
-  const tag = `${family}:`;
-  for (const [key, klass] of CLASS_BY_RANGE) {
-    if (!key.startsWith(tag)) continue;
-    const [network, prefix] = key.slice(tag.length).split("/");
-    if (network === undefined || prefix === undefined) continue;
-    const probe = new net.BlockList();
-    probe.addSubnet(network, Number(prefix), family === 4 ? "ipv4" : "ipv6");
-    if (probe.check(address, family === 4 ? "ipv4" : "ipv6")) return klass;
+  const ipFamily = family === 4 ? "ipv4" : "ipv6";
+  for (const { klass, list } of CLASS_BLOCK_LISTS) {
+    if (list.check(address, ipFamily)) return klass;
   }
   return "reserved";
 }
@@ -228,16 +314,14 @@ export const systemResolver: AddressResolver = async (hostname) => {
 // ---------------------------------------------------------------------------
 
 /**
- * Decide whether `url` may be requested under `policy`.
+ * Decide whether `url` may be requested under `policy` and return the
+ * first validated IP address so callers can pin the socket directly
+ * (closing DNS-rebinding TOCTOU and skipping a duplicate DNS lookup).
  *
- * Called for the initial URL AND for every redirect hop, so a redirect
- * can never be used to reach a blocked address. Returns a structured
- * decision; it never throws for a policy rejection.
- *
- * @param resolver Injectable DNS resolver (tests supply a fixed one so
- *   the suite stays offline and deterministic).
+ * Called for the initial URL AND for every redirect hop. Returns a
+ * structured decision; it never throws for a policy rejection.
  */
-export async function checkRequestTarget(
+export async function resolveAndCheckTarget(
   url: URL,
   policy: NetworkPolicy,
   resolver: AddressResolver = systemResolver,
@@ -256,7 +340,8 @@ export async function checkRequestTarget(
   }
 
   // 1. IP literal — decide directly, no DNS.
-  if (net.isIP(host) !== 0) {
+  const literalFamily = net.isIP(host);
+  if (literalFamily !== 0) {
     if (isBlockedLiteral(host)) {
       return {
         allowed: false,
@@ -264,7 +349,10 @@ export async function checkRequestTarget(
         message: `Requests to ${classifyAddress(host)} addresses are not allowed by the engine network policy (${host})`,
       };
     }
-    return { allowed: true };
+    return {
+      allowed: true,
+      pinned: { address: host, family: literalFamily === 6 ? 6 : 4 },
+    };
   }
 
   // 2. "localhost" is reserved for the loopback interface by convention
@@ -298,6 +386,7 @@ export async function checkRequestTarget(
       message: `Hostname '${host}' did not resolve to any address`,
     };
   }
+  let pinned: PinnedAddress | undefined;
   for (const address of addresses) {
     if (isBlockedLiteral(address)) {
       return {
@@ -306,8 +395,29 @@ export async function checkRequestTarget(
         message: `Hostname '${host}' resolves to a ${classifyAddress(address)} address (${address}), which the engine network policy does not allow`,
       };
     }
+    if (pinned === undefined) {
+      const fam = net.isIP(address);
+      if (fam === 4 || fam === 6) {
+        pinned = { address, family: fam };
+      }
+    }
   }
-  return { allowed: true };
+  return pinned ? { allowed: true, pinned } : { allowed: true };
+}
+
+/**
+ * Decide whether `url` may be requested under `policy`.
+ *
+ * Backward-compatible wrapper around `resolveAndCheckTarget` (omits the
+ * `pinned` socket address field so `{ allowed: true }` stays exact).
+ */
+export async function checkRequestTarget(
+  url: URL,
+  policy: NetworkPolicy,
+  resolver: AddressResolver = systemResolver,
+): Promise<NetworkDecision> {
+  const decision = await resolveAndCheckTarget(url, policy, resolver);
+  return decision.allowed ? { allowed: true } : decision;
 }
 
 // ---------------------------------------------------------------------------

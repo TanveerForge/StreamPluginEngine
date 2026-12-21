@@ -11,11 +11,13 @@ This document explains how [StormStream](https://github.com/Skywave22/StormStrea
 
 Both implement **the same contract** so a plugin is portable:
 
-* Same `PluginManifest` validation (id, version, entry, domains/mirrors/settings, apiVersion)
-* Same `PluginContext` surface: `manifest` + `log` + `http` + `json` + `html` + `store`
-* Same network policy: SSRF block + enforced `domains`/`mirrors` on every hop
+* Same `PluginManifest` validation (id, version, entry, domains/mirrors/providers/settings, apiVersion)
+* Same `PluginContext` surface: `manifest` + `log` + `http` + `json` + `html` (incl. `selectOne`/`extractMany`/`text`/`attr` on v2) + `store`
+* Same `MediaRequest` and rich `SourceResult` fields (`format`, `headers`, `isLive`, `isDownload`, `bitrate`, `codec`, `hdr`, `audioLanguages`, `sizeBytes`, `skipTimings`)
+* Same network policy: SSRF block + enforced `domains`/`mirrors`/`providers` on every hop
 * Same storage quotas (256 keys, 64-char keys, 4 KiB/value, 64 KiB total, depth 8) + one persist per call
 * Same result normalization: `normalizeSourceResults()` / `normalizeSourceResults` in Dart
+* Shared pure-JS helpers via `stream-plugin-engine/sdk` (`parseM3u8`, UTF-8 Base64, SHA-256, HMAC-SHA-256, query/URL helpers)
 
 A plugin author targets the **Standard Capabilities** (`home`, `search`, `getDetails`, `getEpisodes`, `getSources`) and the engine normalizes the result — the app never sees untrusted output.
 
@@ -74,7 +76,7 @@ dependencies:
     path: ../StreamPluginEngine  # or git: https://github.com/Skywave22/StreamPluginEngine
 ```
 
-Or keep the Dart port standalone (current) and keep the two repos in sync via this document and the conformance tests in `StormStream/test/engine_test.dart` (mirrors `tests/store.test.ts`, `tests/network-policy.test.ts`, etc.).
+Or keep the Dart port standalone (current) and keep the two repos in sync via this document and the 9 shared language-agnostic JSON conformance suites in `conformance/` (`manifest.json`, `domains.json`, `results.json`, `network.json`, `store.json`, `registry.json`, `sdk.json`, `compat.json`, `settings.json`), verified here by `tests/conformance.test.ts` and mirrorable in `StormStream/test/engine_test.dart`.
 
 ## License
 

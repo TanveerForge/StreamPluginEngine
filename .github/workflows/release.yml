@@ -17,12 +17,32 @@ jobs:
           node-version: 22.x
           cache: npm
       - run: npm ci
-      - run: npm run build
+      - run: npm run typecheck
+      - run: npm run lint
       - run: npm test
-      - name: Pack dist
+      - name: Verify package exports and CLI
+        run: |
+          node --input-type=module -e "
+            import * as engine from './dist/src/index.js';
+            for (const sub of [
+              './dist/src/manifest.js','./dist/src/loader.js','./dist/src/manager.js',
+              './dist/src/runtime.js','./dist/src/http.js','./dist/src/network.js',
+              './dist/src/parsing.js','./dist/src/results.js','./dist/src/coordinator.js',
+              './dist/src/store.js','./dist/src/store-file.js','./dist/src/registry.js',
+              './dist/src/sdk.js','./dist/src/compat.js','./dist/src/crypto-host.js',
+            ]) {
+              await import(sub);
+            }
+            console.log('release surface OK:', Object.keys(engine).length, 'exports');
+          "
+          node dist/src/cli.js --version
+      - name: Pack dist and generate checksum
         run: |
           npm pack --dry-run
-          tar -czf dist.tgz dist/ LICENSE README.md ARCHITECTURE.md CHANGELOG.md
-      - uses: softprops/action-gh-release@v1
+          tar -czf dist.tgz dist/ conformance/ LICENSE README.md ARCHITECTURE.md CHANGELOG.md INTEGRATION.md SECURITY.md
+          sha256sum dist.tgz > dist.tgz.sha256
+      - uses: softprops/action-gh-release@v3
         with:
-          files: dist.tgz
+          files: |
+            dist.tgz
+            dist.tgz.sha256

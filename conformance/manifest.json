@@ -1,0 +1,87 @@
+[
+  {
+    "name": "valid minimal manifest",
+    "input": { "id": "demo.source", "name": "Demo", "version": "1.0.0", "entry": "plugin.js" },
+    "ok": true
+  },
+  {
+    "name": "valid v2 manifest with mirrors and providers",
+    "input": {
+      "id": "demo.multi",
+      "name": "Demo Multi",
+      "version": "1.2.3",
+      "entry": "plugin.js",
+      "apiVersion": 2,
+      "domains": ["example.com"],
+      "mirrors": ["mirror.example.com"],
+      "providers": [
+        { "id": "feed.one", "name": "Feed One", "baseUrl": "one.example.com" }
+      ]
+    },
+    "ok": true
+  },
+  {
+    "name": "valid manifest with mirror and select settings",
+    "input": {
+      "id": "demo.settings",
+      "name": "Demo Settings",
+      "version": "2.0.0-beta.1",
+      "entry": "plugin.js",
+      "mirrors": ["a.example.com", "b.example.com"],
+      "settings": [
+        { "key": "mirror", "type": "mirror", "default": "a.example.com" },
+        { "key": "quality", "type": "select", "options": ["1080p", "720p"], "default": "1080p" },
+        { "key": "live", "type": "boolean", "default": false }
+      ]
+    },
+    "ok": true
+  },
+  {
+    "name": "reject entry colliding with manifest.json",
+    "input": { "id": "bad.coll", "name": "Bad", "version": "1.0.0", "entry": "Manifest.JSON" },
+    "ok": false
+  },
+  {
+    "name": "reject dot entry",
+    "input": { "id": "bad.dot", "name": "Bad", "version": "1.0.0", "entry": "./" },
+    "ok": false
+  },
+  {
+    "name": "reject malformed domain pattern",
+    "input": { "id": "bad.dom", "name": "Bad", "version": "1.0.0", "entry": "plugin.js", "domains": ["not a host/path"] },
+    "ok": false
+  },
+  {
+    "name": "reject duplicate select setting options",
+    "input": {
+      "id": "bad.opt",
+      "name": "Bad",
+      "version": "1.0.0",
+      "entry": "plugin.js",
+      "settings": [{ "key": "q", "type": "select", "options": ["hd", "hd"], "default": "hd" }]
+    },
+    "ok": false
+  },
+  {
+    "name": "reject mirror setting default outside declared mirrors",
+    "input": {
+      "id": "bad.mirror",
+      "name": "Bad",
+      "version": "1.0.0",
+      "entry": "plugin.js",
+      "mirrors": ["good.example.com"],
+      "settings": [{ "key": "m", "type": "mirror", "default": "evil.example.com" }]
+    },
+    "ok": false
+  },
+  {
+    "name": "reject unsupported future apiVersion",
+    "input": { "id": "bad.api", "name": "Bad", "version": "1.0.0", "entry": "plugin.js", "apiVersion": 99 },
+    "ok": false
+  },
+  {
+    "name": "reject unknown top-level field",
+    "input": { "id": "bad.field", "name": "Bad", "version": "1.0.0", "entry": "plugin.js", "extra": true },
+    "ok": false
+  }
+]

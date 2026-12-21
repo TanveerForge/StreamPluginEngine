@@ -1,0 +1,102 @@
+{
+  "manifests": [
+    {
+      "name": "valid ranged and conditional settings",
+      "settings": [
+        { "key": "mode", "type": "select", "options": ["auto", "custom"], "default": "auto", "group": "General" },
+        {
+          "key": "timeoutSec",
+          "type": "number",
+          "default": 15,
+          "min": 5,
+          "max": 60,
+          "step": 5,
+          "placeholder": "15",
+          "group": "Network",
+          "visibleWhen": { "key": "mode", "equals": "custom" }
+        }
+      ],
+      "ok": true
+    },
+    {
+      "name": "rejects min > max",
+      "settings": [
+        { "key": "timeoutSec", "type": "number", "default": 15, "min": 60, "max": 5 }
+      ],
+      "ok": false
+    },
+    {
+      "name": "rejects default outside bounds",
+      "settings": [
+        { "key": "timeoutSec", "type": "number", "default": 2, "min": 5, "max": 60 }
+      ],
+      "ok": false
+    },
+    {
+      "name": "rejects min on non-number setting",
+      "settings": [
+        { "key": "label", "type": "string", "min": 1 }
+      ],
+      "ok": false
+    },
+    {
+      "name": "rejects step <= 0",
+      "settings": [
+        { "key": "timeoutSec", "type": "number", "step": 0 }
+      ],
+      "ok": false
+    },
+    {
+      "name": "rejects self-referencing visibleWhen",
+      "settings": [
+        { "key": "flag", "type": "boolean", "visibleWhen": { "key": "flag", "equals": true } }
+      ],
+      "ok": false
+    },
+    {
+      "name": "rejects missing visibleWhen target",
+      "settings": [
+        { "key": "child", "type": "string", "visibleWhen": { "key": "ghost", "equals": "x" } }
+      ],
+      "ok": false
+    },
+    {
+      "name": "rejects mismatched visibleWhen equals type",
+      "settings": [
+        { "key": "flag", "type": "boolean", "default": false },
+        { "key": "child", "type": "string", "visibleWhen": { "key": "flag", "equals": "true" } }
+      ],
+      "ok": false
+    },
+    {
+      "name": "rejects circular visibleWhen cycle",
+      "settings": [
+        { "key": "a", "type": "boolean", "visibleWhen": { "key": "b", "equals": true } },
+        { "key": "b", "type": "boolean", "visibleWhen": { "key": "a", "equals": true } }
+      ],
+      "ok": false
+    }
+  ],
+  "visibility": [
+    {
+      "name": "hides child and grandchild when root disabled",
+      "settings": [
+        { "key": "advanced", "type": "boolean", "default": false },
+        { "key": "custom", "type": "boolean", "default": true, "visibleWhen": { "key": "advanced", "equals": true } },
+        { "key": "retries", "type": "number", "default": 3, "visibleWhen": { "key": "custom", "equals": true } }
+      ],
+      "values": {},
+      "expectedKeys": ["advanced"]
+    },
+    {
+      "name": "reveals chained descendants when parents match",
+      "settings": [
+        { "key": "advanced", "type": "boolean", "default": false },
+        { "key": "custom", "type": "boolean", "default": true, "visibleWhen": { "key": "advanced", "equals": true } },
+        { "key": "retries", "type": "number", "default": 3, "visibleWhen": { "key": "custom", "equals": true } }
+      ],
+      "values": { "advanced": true },
+      "expectedKeys": ["advanced", "custom", "retries"]
+    }
+  ]
+}

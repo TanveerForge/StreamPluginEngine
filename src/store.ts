@@ -54,6 +54,16 @@ export const STORE_ERROR_CODES = [
 
 export type StoreErrorCode = (typeof STORE_ERROR_CODES)[number];
 
+/** Guest-facing synchronous surface exposed as `context.store`. */
+export interface PluginStoreSurface {
+  get<T = unknown>(key: string, fallback?: T): T | undefined;
+  set(key: string, value: unknown): true;
+  delete(key: string): boolean;
+  has(key: string): boolean;
+  keys(): string[];
+  all(): Record<string, unknown>;
+}
+
 /** A structured store error, shaped like every other engine error. */
 export interface StoreError {
   code: StoreErrorCode;
@@ -123,8 +133,10 @@ export function isValidStoreKey(key: unknown): key is string {
   );
 }
 
+const UTF8_ENCODER = new TextEncoder();
+
 function utf8Bytes(value: string): number {
-  return new TextEncoder().encode(value).length;
+  return UTF8_ENCODER.encode(value).length;
 }
 
 /**
@@ -142,6 +154,14 @@ function utf8Bytes(value: string): number {
 export function sanitizeStoreValue(
   value: unknown,
 ): { ok: true; value: unknown } | { ok: false; error: StoreError } {
+  const checked = sanitizeStoreValueWithSize(value);
+  if (!checked.ok) return checked;
+  return { ok: true, value: checked.value };
+}
+
+function sanitizeStoreValueWithSize(
+  value: unknown,
+): { ok: true; value: unknown; serializedBytes: number } | { ok: false; error: StoreError } {
   const invalid = (message: string): { ok: false; error: StoreError } => ({
     ok: false,
     error: { code: "STORE_INVALID_VALUE", message },
@@ -163,7 +183,8 @@ export function sanitizeStoreValue(
     // JSON.stringify returns undefined for functions and symbols.
     return invalid("Value must be JSON-serializable (got a function or symbol)");
   }
-  if (utf8Bytes(text) > STORE_LIMITS.maxValueBytes) {
+  const serializedBytes = utf8Bytes(text);
+  if (serializedBytes > STORE_LIMITS.maxValueBytes) {
     return invalid(
       `Value exceeds ${STORE_LIMITS.maxValueBytes} bytes when serialized`,
     );
@@ -182,7 +203,7 @@ export function sanitizeStoreValue(
   if (problem) {
     return invalid(problem);
   }
-  return { ok: true, value: copy };
+  return { ok: true, value: copy, serializedBytes };
 }
 
 /** Depth-first scan for prototype-polluting keys and excessive nesting. */
@@ -227,6 +248,10 @@ export class PluginStore {
   /** True when the plugin has settings declared in its manifest. */
   readonly hasSettings: boolean;
   private values: Record<string, unknown> = {};
+  /** Per-key UTF-8 JSON entry size (`"key":<value>`), for O(1)-key-count quota checks. */
+  private keySizes = new Map<string, number>();
+  /** Exact UTF-8 size of `JSON.stringify(this.values)` (2 bytes for `{}`). */
+  private totalBytes = 2;
   private dirty = false;
   private loaded = false;
   /**
@@ -276,14 +301,26 @@ export class PluginStore {
       raw = {};
     }
     const restored: Record<string, unknown> = {};
+    const sizes = new Map<string, number>();
+    let total = 2; // "{}"
     if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
       for (const [key, value] of Object.entries(raw)) {
         if (!isValidStoreKey(key)) continue;
-        const checked = sanitizeStoreValue(value);
-        if (checked.ok) restored[key] = checked.value;
+        const checked = sanitizeStoreValueWithSize(value);
+        if (checked.ok) {
+          // Valid keys match [A-Za-z0-9._-]+ (ASCII, no escapes), so
+          // JSON.stringify(key) is always `"<key>"` (key.length + 2 bytes).
+          const entryBytes = key.length + 3 + checked.serializedBytes;
+          if (sizes.size > 0) total += 1; // comma
+          total += entryBytes;
+          restored[key] = checked.value;
+          sizes.set(key, entryBytes);
+        }
       }
     }
     this.values = restored;
+    this.keySizes = sizes;
+    this.totalBytes = total;
     this.loaded = true;
   }
 
@@ -339,13 +376,14 @@ export class PluginStore {
         },
       };
     }
-    const checked = sanitizeStoreValue(value);
+    const checked = sanitizeStoreValueWithSize(value);
     if (!checked.ok) {
       return checked;
     }
 
-    const isNewKey = !Object.prototype.hasOwnProperty.call(this.values, key);
-    if (isNewKey && Object.keys(this.values).length >= STORE_LIMITS.maxKeys) {
+    const previousSize = this.keySizes.get(key);
+    const isNewKey = previousSize === undefined;
+    if (isNewKey && this.keySizes.size >= STORE_LIMITS.maxKeys) {
       return {
         ok: false,
         error: {
@@ -355,9 +393,14 @@ export class PluginStore {
       };
     }
 
-    const next = { ...this.values, [key]: checked.value };
-    const totalBytes = utf8Bytes(JSON.stringify(next));
-    if (totalBytes > STORE_LIMITS.maxTotalBytes) {
+    // O(value size) incremental JSON byte accounting: matches
+    // `utf8Bytes(JSON.stringify(this.values))` exactly. Valid keys match
+    // [A-Za-z0-9._-]+ (ASCII, no escapes), so `"<key>":` is key.length + 3 bytes.
+    const newEntryBytes = key.length + 3 + checked.serializedBytes;
+    const nextTotalBytes = isNewKey
+      ? this.totalBytes + (this.keySizes.size > 0 ? 1 : 0) + newEntryBytes
+      : this.totalBytes - previousSize + newEntryBytes;
+    if (nextTotalBytes > STORE_LIMITS.maxTotalBytes) {
       return {
         ok: false,
         error: {
@@ -367,7 +410,9 @@ export class PluginStore {
       };
     }
 
-    this.values = next;
+    this.values[key] = checked.value;
+    this.keySizes.set(key, newEntryBytes);
+    this.totalBytes = nextTotalBytes;
     this.dirty = true;
     return { ok: true };
   }
@@ -377,12 +422,13 @@ export class PluginStore {
     if (!isValidStoreKey(key)) {
       return false;
     }
-    if (!Object.prototype.hasOwnProperty.call(this.values, key)) {
+    const previousSize = this.keySizes.get(key);
+    if (previousSize === undefined) {
       return false;
     }
-    const next = { ...this.values };
-    delete next[key];
-    this.values = next;
+    delete this.values[key];
+    this.keySizes.delete(key);
+    this.totalBytes -= previousSize + (this.keySizes.size > 0 ? 1 : 0);
     this.dirty = true;
     return true;
   }
@@ -464,6 +510,58 @@ export function findSetting(
   key: string,
 ): PluginSetting | undefined {
   return settings?.find((setting) => setting.key === key);
+}
+
+/**
+ * Validate a candidate value against a numeric setting's `min`/`max` bounds.
+ * Returns a human-readable error message when out of range, or `null` when fine.
+ */
+export function checkSettingBounds(
+  setting: PluginSetting | undefined,
+  value: unknown,
+): string | null {
+  if (!setting || setting.type !== "number" || typeof value !== "number" || !Number.isFinite(value)) {
+    return null;
+  }
+  if (setting.min !== undefined && value < setting.min) {
+    return `Setting '${setting.key}' must be >= ${setting.min} (got ${value})`;
+  }
+  if (setting.max !== undefined && value > setting.max) {
+    return `Setting '${setting.key}' must be <= ${setting.max} (got ${value})`;
+  }
+  return null;
+}
+
+/**
+ * Evaluate conditional `visibleWhen` rules across declared settings so
+ * every host UI (StormStream Flutter, CLI, desktop) shows the exact same
+ * active fields. Supports chained dependencies (a hidden parent hides
+ * its children).
+ */
+export function resolveVisibleSettings(
+  settings: readonly PluginSetting[] | undefined,
+  currentValues: Readonly<Record<string, unknown>> = {},
+): PluginSetting[] {
+  if (!settings || settings.length === 0) return [];
+  const byKey = new Map<string, PluginSetting>();
+  for (const s of settings) byKey.set(s.key, s);
+
+  const valueOf = (s: PluginSetting): unknown =>
+    Object.prototype.hasOwnProperty.call(currentValues, s.key)
+      ? currentValues[s.key]
+      : s.default;
+
+  const isVisible = (s: PluginSetting, visiting: Set<string>): boolean => {
+    if (!s.visibleWhen) return true;
+    if (visiting.has(s.key)) return false;
+    visiting.add(s.key);
+    const parent = byKey.get(s.visibleWhen.key);
+    if (!parent) return false;
+    if (!isVisible(parent, visiting)) return false;
+    return valueOf(parent) === s.visibleWhen.equals;
+  };
+
+  return settings.filter((s) => isVisible(s, new Set()));
 }
 
 /** Creates a store for a manifest, wiring its declared defaults. */

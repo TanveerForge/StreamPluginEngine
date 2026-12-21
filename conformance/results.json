@@ -1,0 +1,70 @@
+[
+  {
+    "name": "rich playback metadata preserved and case-insensitive headers deduped",
+    "input": [
+      {
+        "id": "r1",
+        "title": "  Movie 4K  ",
+        "type": "movie",
+        "url": "https://cdn.example.com/master.m3u8",
+        "quality": "4K",
+        "format": "m3u8",
+        "isDownload": false,
+        "bitrate": 12000000,
+        "codec": "hevc",
+        "hdr": "dolby-vision",
+        "audioLanguages": ["en", "EN", "ja"],
+        "sizeBytes": 4200000000,
+        "skipTimings": [
+          { "start": 10, "end": 95, "type": "intro" },
+          { "start": 100, "end": 50, "type": "outro" }
+        ],
+        "headers": { "Referer": "https://site.example/", "referer": "https://evil.example/", "Host": "evil.example" }
+      }
+    ],
+    "ok": true,
+    "expectedCount": 1
+  },
+  {
+    "name": "isLive boolean preserved and unknown format dropped",
+    "input": [
+      {
+        "id": "live1",
+        "title": "Live News",
+        "type": "source",
+        "url": "https://cdn.example.com/live.m3u8",
+        "isLive": true,
+        "format": "avi"
+      }
+    ],
+    "ok": true,
+    "expectedCount": 1
+  },
+  {
+    "name": "duplicate ids keep first occurrence",
+    "input": [
+      { "id": "dup", "title": "First", "type": "source", "url": "https://cdn.example.com/1" },
+      { "id": "dup", "title": "Second", "type": "source", "url": "https://cdn.example.com/2" }
+    ],
+    "ok": true,
+    "expectedCount": 1
+  },
+  {
+    "name": "reject javascript URL scheme",
+    "input": [{ "id": "bad", "title": "X", "type": "source", "url": "javascript:alert(1)" }],
+    "ok": false,
+    "errorCode": "RESULT_INVALID_URL"
+  },
+  {
+    "name": "reject prototype pollution metadata key",
+    "input": [{ "id": "pp", "title": "X", "type": "source", "url": "https://example.com/x", "metadata": { "constructor": "x" } }],
+    "ok": false,
+    "errorCode": "RESULT_INVALID"
+  },
+  {
+    "name": "reject nested object in metadata",
+    "input": [{ "id": "nest", "title": "X", "type": "source", "url": "https://example.com/x", "metadata": { "nested": { "a": 1 } } }],
+    "ok": false,
+    "errorCode": "RESULT_INVALID"
+  }
+]

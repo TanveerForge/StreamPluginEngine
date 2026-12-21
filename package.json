@@ -16,6 +16,9 @@
   "type": "module",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
+  "bin": {
+    "spe": "dist/src/cli.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/src/index.d.ts",
@@ -45,9 +48,9 @@
       "types": "./dist/src/network.d.ts",
       "import": "./dist/src/network.js"
     },
-    "./phase5": {
-      "types": "./dist/src/phase5.d.ts",
-      "import": "./dist/src/phase5.js"
+    "./parsing": {
+      "types": "./dist/src/parsing.d.ts",
+      "import": "./dist/src/parsing.js"
     },
     "./results": {
       "types": "./dist/src/results.d.ts",
@@ -65,10 +68,27 @@
     "./registry": {
       "types": "./dist/src/registry.d.ts",
       "import": "./dist/src/registry.js"
+    },
+    "./sdk": {
+      "types": "./dist/src/sdk.d.ts",
+      "import": "./dist/src/sdk.js"
+    },
+    "./compat": {
+      "types": "./dist/src/compat.d.ts",
+      "import": "./dist/src/compat.js"
+    },
+    "./crypto": {
+      "types": "./dist/src/crypto-host.d.ts",
+      "import": "./dist/src/crypto-host.js"
+    },
+    "./store-file": {
+      "types": "./dist/src/store-file.d.ts",
+      "import": "./dist/src/store-file.js"
     }
   },
   "files": [
     "dist/src",
+    "conformance",
     "ARCHITECTURE.md",
     "README.md",
     "CHANGELOG.md",
@@ -91,7 +111,8 @@
     "bench": "npm run build && node tools/benchmark.mjs",
     "plugins:list": "npm run build && node dist/src/cli.js",
     "plugin:run": "npm run build && node dist/src/cli.js run",
-    "plugins:validate": "npm run build && node dist/src/cli.js validate"
+    "plugins:validate": "npm run build && node dist/src/cli.js validate",
+    "spe": "npm run build && node dist/src/cli.js"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",

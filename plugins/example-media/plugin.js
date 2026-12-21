@@ -103,7 +103,7 @@ export const plugin = {
         quality: preferredQuality(context) === "auto" ? quality : preferredQuality(context),
         format: "m3u8",
         // Many media endpoints only serve with the provider's Referer.
-        headers: { Referer: `${base(context)}/`, "User-Agent": "StreamPluginEngine/0.4" },
+        headers: { Referer: `${base(context)}/`, "User-Agent": "StreamPluginEngine/0.5" },
         subtitles: [
           { url: `${base(context)}${link.href}.en.vtt`, language: "en", name: "English" },
         ],
