@@ -5,5 +5,11 @@
   { "host": "example.com", "pattern": "*.example.com", "match": false },
   { "host": "sub.example.com", "pattern": "*.example.com", "match": true },
   { "host": "EXAMPLE.COM.", "pattern": "example.com", "match": true },
-  { "host": "anything.test", "pattern": "invalid/pattern", "match": false }
+  { "host": "anything.test", "pattern": "invalid/pattern", "match": false },
+  { "host": "a.b.example.com", "pattern": ".example.com", "match": true },
+  { "host": "example.com", "pattern": ".example.com", "match": false },
+  { "host": "notexample.com", "pattern": "example.com", "match": false },
+  { "host": "allowed.example.evil.test", "pattern": "allowed.example", "match": false },
+  { "host": "xn--bcher-kva.example", "pattern": "bücher.example", "match": true },
+  { "host": "example.com", "pattern": "   ", "match": false }
 ]

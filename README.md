@@ -8,7 +8,7 @@ Lightweight, cross-platform plugin engine for a future media/streaming applicati
 final validation and developer-only tooling (security regression, CLI
 end-to-end, and lifecycle/concurrency tests plus a benchmark harness); it
 adds no runtime capability. `ENGINE_PHASE` therefore stays **6**;
-`ENGINE_VERSION` is **0.5.0** and `ENGINE_API_VERSION` is **2**. **341/341
+`ENGINE_VERSION` is **0.5.0** and `ENGINE_API_VERSION` is **2**. **354/354
 tests pass** across unit, security, HTTP, conformance, CLI, and sandbox
 suites. See `benchmarks/v0.5.0.txt` for measured performance and the
 roadmap in `ARCHITECTURE.md`.
@@ -17,28 +17,33 @@ roadmap in `ARCHITECTURE.md`.
 
 - **Zero-copy v2 DOM handles + compiled selector LRU cache** plus batch
   helpers (`selectOne`, `extractMany(handles, fields?)`, `text`, `attr`).
-  `extractMany` with field projection runs **0.28 ms** for 20 cards
-  (**2.4× faster** than v2 single-extract, **30× faster** than v1).
+  Measured in `benchmarks/v0.5.0.txt`: `extractMany` with field
+  projection runs **0.41 ms** for 20 cards (**2.2× faster** than v2
+  single-extract `0.91 ms`, **10.9× faster** than v1 `4.45 ms`).
 - **Direct guest value transfers** (no `evalCode` on hot paths), frozen
   cached `context.json`, zero double-parse for `http.getJson()`, and a
-  per-call in-guest `context.store` read cache (**100 reads in 0.12 ms** —
-  **5.2× faster** than `main`).
+  per-call in-guest `context.store` read cache (**100 reads in 0.13 ms**).
 - **IP-pinned keep-alive `HttpClient`** with bounded `DnsCache`,
   gzip/deflate/br decompression capped on decoded bytes, cross-origin
-  redirect header stripping, and opt-in scoped GET cache + singleflight.
-  Loopback host requests dropped **0.96 ms → 0.47 ms (2.04× faster)**.
+  redirect header stripping, `POST`→`GET` redirect body-header stripping,
+  and opt-in scoped GET cache + singleflight (skipping `Set-Cookie` and
+  `Vary: *`). Loopback host requests run **0.37 ms**; cached GET hits
+  run **0.0045 ms (221k ops/s)**.
 - **Progressive `collectSourcesStream()` + `softTimeoutMs`**, in-flight
   `AbortSignal` cancellation, `rankSources()` weighted scoring,
   `PluginReliabilityTracker`, `MirrorHealthTracker`, opt-in
-  `probeTopSources()`, and `PluginPool` (lazy load + idle-LRU eviction).
+  `probeTopSources()`, and `PluginPool` (lazy load + idle-LRU eviction,
+  **0.058 ms** warm hit).
 - **Rich playback metadata** (`isDownload`, `bitrate`, `codec`, `hdr`,
   `audioLanguages`, `sizeBytes`, `skipTimings`), `providers[]` multi-feed
   manifests, `MediaRequest` input type, `manifestSha256` + multi-file
-  verified registry bundles + `fetchMirrorDelta()`.
-- **Pure-JS SDK (`stream-plugin-engine/sdk`)** (`parseM3u8`, UTF-8
-  Base64, SHA-256, HMAC-SHA-256, query/URL helpers), **`conformance/*.json`**
-  cross-platform vectors, and upgraded **`spe` CLI** (`init`, `bundle`,
-  `test`, `pack`, `dev`, `run --trace`, `validate`, `list`).
+  verified registry bundles + `fetchMirrorDelta()` + `PluginRegistry.destroy()`.
+- **Pure-JS SDK (`stream-plugin-engine/sdk`)** (`parseM3u8` at **0.016 ms**,
+  UTF-8 Base64, SHA-256 at **0.011 ms**, HMAC-SHA-256, query/URL helpers),
+  **7 `conformance/*.json` suites** (`manifest`, `domains`, `results`,
+  `network`, `store`, `registry`, `sdk`), and upgraded **`spe` CLI**
+  (`init`, `bundle`, `test --trace`, `pack --files`, `dev --files`,
+  `run --trace`, `validate`, `list`, `--help`, `--version`).
 
 **v0.4.0 adds what the other plugin systems have — implemented from
 scratch, and faster.** Three ecosystems were studied for this release
@@ -206,7 +211,7 @@ Requires Node.js >= 20.19 (the HTML parsing stack declares `>=20.19`).
 ```bash
 npm install
 npm run build
-npm test                                     # 316 tests, offline, deterministic
+npm test                                     # 354 tests, offline, deterministic
 npm run typecheck                            # tsc --noEmit (strict)
 npm run lint                                 # ESLint (type-aware)
 npm run plugins:list
@@ -234,11 +239,13 @@ const { results, outcomes, stats } = await coordinator.collectSources(loaded, [q
 ## Project layout
 
 ```text
-src/            Engine source (production runtime — Phases 1-6)
-tests/          Tests (correctness suite, run by `npm test`)
-tools/          Developer-only tooling (benchmark harness — Phase 7)
-plugins/        Example plugin
-.github/        CI (typecheck + lint + tests on Linux/Windows/macOS)
+src/            Engine source (production runtime — Phases 1-6 + SDK + `spe` CLI)
+conformance/    Cross-language JSON conformance vectors (manifest, domains, results, network, store, registry, sdk)
+benchmarks/     Checked-in benchmark snapshots (`v0.3.0.txt`, `v0.4.0.txt`, `v0.5.0.txt`)
+tests/          Tests (correctness + conformance suite, run by `npm test`)
+tools/          Developer-only tooling (benchmark harness — Phase 7, test runner)
+plugins/        Example plugins (`example`, `example-media`)
+.github/        CI (typecheck + lint + tests + package/exports checks on Linux/Windows/macOS)
 dist/           Build output (generated, not committed)
 ```
 
@@ -388,7 +395,7 @@ const runtime = new PluginRuntime({
 });
 ```
 
-Residual risk, stated plainly: the policy resolves DNS to decide and the request resolves DNS again to connect, so a hostile authoritative server can still rebind between the two. Fully closing that needs connection-level address pinning. Deployments running untrusted plugins should also apply OS/network-level egress controls — this is engine-level defence in depth, not an OS boundary.
+DNS pinning: in production, `HttpClient` resolves and validates all DNS answers once (through the bounded `DnsCache`) and pins the validated IP address directly on pooled `node:http`/`node:https` sockets while preserving TLS SNI and `Host`, closing the classic DNS-rebinding TOCTOU window and saving a duplicate lookup. When a caller or test overrides `globalThis.fetch`, `HttpClient` falls back to that transport while still running every domain, SSRF, redirect, header-stripping, and body-cap check (without connection-level IP pinning). Deployments running untrusted plugins should also apply OS/network-level egress controls — this is engine-level defence in depth, not an OS boundary.
 
 The HTTP layer does **not** provide browser automation, CAPTCHA solving, Cloudflare bypass, DRM bypass, authentication bypass, or other security-control circumvention.
 
@@ -634,21 +641,37 @@ evaluated**. The state survives `discoverPlugins()` (a rescan does not
 silently re-enable a plugin), and `unregister()` clears it. Persistence is
 an application concern.
 
-## CLI
+## CLI (`spe`)
 
 ```bash
-node dist/src/cli.js [list] [pluginsDir] [--plugins-dir <dir>]
-node dist/src/cli.js run <pluginId> <operation> [jsonArgs] [--plugins-dir <dir>]
-node dist/src/cli.js validate <pluginDir | manifest.json>
+spe [list] [pluginsDir] [--plugins-dir <dir>]
+spe run <pluginId> <operation> [jsonArgs] [--plugins-dir <dir>] [--trace]
+spe validate <pluginDir | manifest.json>
+spe init <pluginId> [--dir <targetDir>]
+spe pack <pluginDir> --base-url <url> [--files a.js,lib/b.js] [--out <file>] [--tags a,b]
+spe test <pluginDir> [--fixture <file.json>] [--trace]
+spe dev <pluginDir> [--port <port>] [--files a.js,lib/b.js]
+spe bundle <entry.ts> [--out <plugin.js>]
+spe --help | --version
 ```
 
 - `list` prints each plugin's ID, version, status, enabled state, and its
   enforced domains, then reports any plugin that failed to load.
-- `run` executes one capability with JSON arguments.
-- `validate` (v0.2.0) is plugin-author tooling: it runs the engine's own
-  validator against a plugin directory (manifest **and** entry file) or a
-  standalone manifest file and prints every problem, exiting `1` if the
-  plugin would not load.
+- `run` executes one capability with JSON arguments; `--trace` prints HTTP
+  request/byte/time and HTML parse/select/extract counts.
+- `validate` runs the engine's own validator against a plugin directory
+  (manifest **and** entry file, including symlink checks) or a standalone
+  manifest file and reports domains, mirrors, providers, and settings,
+  exiting `1` if the plugin would not load.
+- `init` scaffolds a working `apiVersion: 2` plugin with offline
+  `fixture.json`.
+- `pack` emits a registry feed with `sha256`, `manifestSha256`, and
+  optional `--files` multi-file bundle hashes.
+- `test` runs `fixture.json` checks (supports `expectSources`, `expect`,
+  `expectError`, and `--trace`).
+- `dev` serves a local registry feed and realpath-contained plugin assets
+  on `127.0.0.1`.
+- `bundle` compiles a TypeScript plugin entry via optional `esbuild`.
 - `--plugins-dir` makes `list` and `run` independent of the current working
   directory.
 
@@ -675,7 +698,11 @@ own code.
 | Result validation | app-side | app-side | app-side | ✅ normalized + validated before an app ever sees it |
 | Playback metadata (`format`, headers) | partial | partial | partial | ✅ validated, denylisted headers |
 | Live stream flag | — | ✅ live streams | — | ✅ `isLive` |
-| Cancellation | — | — | ✅ `signal` in scrapers | ✅ `AbortSignal` per call + per fan-out |
+| Rich playback metadata & ranking | basic | basic | basic | ✅ `isDownload`, `bitrate`, `codec`, `hdr`, `audioLanguages`, `sizeBytes`, `skipTimings`, `rankSources()` |
+| Streaming fan-out & health tracking | — | — | — | ✅ `collectSourcesStream()`, `softTimeoutMs`, `PluginReliabilityTracker`, `MirrorHealthTracker`, `probeTopSources()` |
+| Lazy plugin pool | — | — | — | ✅ `PluginPool` (LRU idle eviction, **0.058 ms** warm hit) |
+| Pure-JS SDK + conformance + CLI | partial | partial | partial | ✅ `stream-plugin-engine/sdk`, 7 `conformance/*.json` suites, `spe` CLI (`init`/`pack`/`test`/`dev`/`bundle`) |
+| Cancellation | — | — | ✅ `signal` in scrapers | ✅ `AbortSignal` per call + per fan-out (in-flight HTTP cancel) |
 
 Where this engine is deliberately *outside* these systems' scope: it does
 not solve CAPTCHAs, bypass Cloudflare or DRM, or play/download media. It
@@ -685,7 +712,7 @@ player.
 ### The measurements behind "faster"
 
 `npm run bench`, one machine, same fixtures — the full runs are checked in
-under `benchmarks/` (`v0.3.0.txt`, `v0.4.0.txt`):
+under `benchmarks/` (`v0.3.0.txt`, `v0.4.0.txt`, `v0.5.0.txt`):
 
 | Work | v1 style (tree/in-guest parse) | ours | Speed-up |
 | --- | --- | --- | --- |
@@ -952,7 +979,7 @@ v0.2.0 adds the enforcement layer:
 Run:
 
 ```bash
-npm test        # correctness suite (316 tests, offline, deterministic)
+npm test        # correctness suite (354 tests, offline, deterministic)
 npm run typecheck
 npm run lint
 npm run bench   # developer-only benchmarks — NOT part of the test suite

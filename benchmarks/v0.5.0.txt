@@ -10,68 +10,78 @@ StreamPluginEngine — developer benchmark
 node v20.20.2, linux x64
 All inputs are static or local; no external network is used.
 
-QuickJS/Wasm module init: 15 ms (one-time, cached)
+QuickJS/Wasm module init: 26 ms (one-time, cached)
 
 Host-side (Phase 5 + Phase 6, no sandbox)
 ─────────────────────────────────────────
-  host: parseHtml (20 items)               0.3196 ms/op       3,129 ops/s   (300 ops in 96 ms)
-  host: parseHtml (500 items)              6.0887 ms/op         164 ops/s   (40 ops in 244 ms)
-  host: selectHtml (20 matches)            0.3673 ms/op       2,723 ops/s   (200 ops in 73 ms)
-  host: extractHtml (1 element)            0.3357 ms/op       2,979 ops/s   (200 ops in 67 ms)
-  host: normalizeSourceResults (100)       0.1840 ms/op       5,434 ops/s   (300 ops in 55 ms)
-  host: normalizeSourceResults (1000)      2.1523 ms/op         465 ops/s   (40 ops in 86 ms)
-  host: JSON.parse (100-item payload)      0.0217 ms/op      46,054 ops/s   (500 ops in 11 ms)
+  host: parseHtml (20 items)               0.2974 ms/op       3,362 ops/s   (300 ops in 89 ms)
+  host: parseHtml (500 items)              5.5006 ms/op         182 ops/s   (40 ops in 220 ms)
+  host: selectHtml (20 matches)            0.2724 ms/op       3,671 ops/s   (200 ops in 54 ms)
+  host: extractHtml (1 element)            0.4190 ms/op       2,387 ops/s   (200 ops in 84 ms)
+  host: normalizeSourceResults (100)       0.2517 ms/op       3,972 ops/s   (300 ops in 76 ms)
+  host: normalizeSourceResults (1000)      2.5255 ms/op         396 ops/s   (40 ops in 101 ms)
+  host: JSON.parse (100-item payload)      0.0209 ms/op      47,866 ops/s   (500 ops in 10 ms)
 
-First plugin load (incl. context creation): 27.3 ms
+First plugin load (incl. context creation): 23.4 ms
 
 Guest-side, html API v1 — tree crosses the Wasm boundary (Phase 3/4/5)
 ──────────────────────────────────────────────────────────────────────
-  guest: execute noop capability                 0.1251 ms/op       7,994 ops/s   (500 ops in 63 ms)
-  guest: execute returning an object             0.1256 ms/op       7,962 ops/s   (500 ops in 63 ms)
-  guest: context.json.parse                      0.1424 ms/op       7,022 ops/s   (200 ops in 28 ms)
-  guest: context.json.stringify                  0.0493 ms/op      20,272 ops/s   (500 ops in 25 ms)
-  guest: context.html.parse  [v1 tree]           0.6164 ms/op       1,622 ops/s   (200 ops in 123 ms)
-  guest: context.html.select [v1 tree]           2.2875 ms/op         437 ops/s   (150 ops in 343 ms)
-  guest: context.html.extract x20 [v1 tree]      4.2880 ms/op         233 ops/s   (100 ops in 429 ms)
+  guest: execute noop capability                 0.1651 ms/op       6,057 ops/s   (500 ops in 83 ms)
+  guest: execute returning an object             0.1199 ms/op       8,341 ops/s   (500 ops in 60 ms)
+  guest: context.json.parse                      0.1474 ms/op       6,784 ops/s   (200 ops in 29 ms)
+  guest: context.json.stringify                  0.0589 ms/op      16,976 ops/s   (500 ops in 29 ms)
+  guest: context.html.parse  [v1 tree]           0.6794 ms/op       1,472 ops/s   (200 ops in 136 ms)
+  guest: context.html.select [v1 tree]           2.5133 ms/op         398 ops/s   (150 ops in 377 ms)
+  guest: context.html.extract x20 [v1 tree]      4.4488 ms/op         225 ops/s   (100 ops in 445 ms)
 
 Guest-side, html API v2 — only handles cross the Wasm boundary (apiVersion 2)
 ─────────────────────────────────────────────────────────────────────────────
-  guest: context.html.parse  [v2 handles]           0.3812 ms/op       2,623 ops/s   (300 ops in 114 ms)
-  guest: context.html.select [v2 handles]           0.3660 ms/op       2,732 ops/s   (300 ops in 110 ms)
-  guest: context.html.extract x20 [v2 handles]      0.8485 ms/op       1,178 ops/s   (200 ops in 170 ms)
+  guest: context.html.parse  [v2 handles]              0.3127 ms/op       3,198 ops/s   (300 ops in 94 ms)
+  guest: context.html.select [v2 handles]              0.3555 ms/op       2,813 ops/s   (300 ops in 107 ms)
+  guest: context.html.selectOne [v2 handles]           0.3036 ms/op       3,294 ops/s   (300 ops in 91 ms)
+  guest: context.html.extract x20 [v2 handles]         0.9076 ms/op       1,102 ops/s   (200 ops in 182 ms)
+  guest: context.html.extractMany x20 [text,href]      0.4075 ms/op       2,454 ops/s   (300 ops in 122 ms)
+  guest: context.html.text + attr [v2 handles]         0.3060 ms/op       3,268 ops/s   (300 ops in 92 ms)
+
+Pure-JS SDK & PluginPool
+────────────────────────
+  sdk: parseM3u8 (master playlist)         0.0156 ms/op      64,236 ops/s   (1000 ops in 16 ms)
+  sdk: sha256HexPure (256 B)               0.0109 ms/op      91,831 ops/s   (1000 ops in 11 ms)
+  pool: PluginPool.execute (warm hit)      0.0575 ms/op      17,397 ops/s   (300 ops in 17 ms)
 
 Per-plugin persistent store (context.store)
 ───────────────────────────────────────────
-  guest: 100x context.store.get (sync reads)      0.1186 ms/op       8,433 ops/s   (300 ops in 36 ms)
-  guest: 10x context.store.set + 1 persist        0.4042 ms/op       2,474 ops/s   (200 ops in 81 ms)
-  guest: context.store.all snapshot               0.0864 ms/op      11,578 ops/s   (300 ops in 26 ms)
+  guest: 100x context.store.get (sync reads)      0.1298 ms/op       7,705 ops/s   (300 ops in 39 ms)
+  guest: 10x context.store.set + 1 persist        0.3628 ms/op       2,757 ops/s   (200 ops in 73 ms)
+  guest: context.store.all snapshot               0.0752 ms/op      13,301 ops/s   (300 ops in 23 ms)
 
 Lifecycle
 ─────────
-  lifecycle: loadPlugin + dispose      1.9825 ms/op         504 ops/s   (60 ops in 119 ms)
+  lifecycle: loadPlugin + dispose      1.9539 ms/op         512 ops/s   (60 ops in 117 ms)
 
   fan-out sanity: 4 plugins, 4 succeeded, 20 results (60 duplicate URLs removed)
 
 Multi-plugin fan-out (PluginCoordinator)
 ────────────────────────────────────────
-  coordinator: collectSources across 4 plugins (htmlSelect each)      7.4922 ms/op         133 ops/s   (40 ops in 300 ms)
+  coordinator: collectSources across 4 plugins (htmlSelect each)      7.6961 ms/op         130 ops/s   (40 ops in 308 ms)
 
   I/O-bound fan-out over 4 plugins (1 loopback GET each):
-    sequential           4.52 ms/round
-    PluginCoordinator    3.40 ms/round
-    speed-up             1.33x
+    sequential           4.58 ms/round
+    PluginCoordinator    3.57 ms/round
+    speed-up             1.28x
     (an instant loopback fixture has no latency to hide — the win
      scales with per-provider latency, measured next)
 
   Same fan-out against a source with 120 ms latency (the real case):
-    sequential           489 ms/round
-    PluginCoordinator    126 ms/round
-    speed-up             3.86x
+    sequential           487 ms/round
+    PluginCoordinator    125 ms/round
+    speed-up             3.91x
 
 HTTP (local loopback fixture — relative only, machine-dependent)
 ────────────────────────────────────────────────────────────────
-  guest: context.http.get (loopback)       1.2286 ms/op         814 ops/s   (100 ops in 123 ms)
-  host: HttpClient.request (loopback)      0.4691 ms/op       2,132 ops/s   (100 ops in 47 ms)
+  guest: context.http.get (loopback)             1.2100 ms/op         826 ops/s   (100 ops in 121 ms)
+  host: HttpClient.request (loopback)            0.3732 ms/op       2,680 ops/s   (100 ops in 37 ms)
+  host: HttpClient.request (cached GET hit)      0.0045 ms/op     221,651 ops/s   (500 ops in 2 ms)
 
 Done. Numbers are relative — compare the same machine across commits.
-Memory after shutdown: { rssMiB: 100.9, heapUsedMiB: 10.6 }
+Memory after shutdown: { rssMiB: 102.7, heapUsedMiB: 10.4 }

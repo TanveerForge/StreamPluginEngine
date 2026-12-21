@@ -517,6 +517,7 @@ export class PluginCoordinator {
     capability: string,
     args: readonly unknown[],
     signal?: AbortSignal,
+    reliability: PluginReliabilityTracker | undefined = this.reliability,
   ): Promise<PluginRunOutcome> {
     try {
       const result = await this.executor.execute(
@@ -525,7 +526,7 @@ export class PluginCoordinator {
         args,
         signal ? { signal } : undefined,
       );
-      this.reliability?.record(
+      reliability?.record(
         plugin.pluginId,
         result.success,
         result.executionTimeMs,
@@ -545,7 +546,7 @@ export class PluginCoordinator {
         executionTimeMs: result.executionTimeMs,
       };
     } catch {
-      this.reliability?.record(plugin.pluginId, false, 0);
+      reliability?.record(plugin.pluginId, false, 0);
       return {
         pluginId: plugin.pluginId,
         ok: false,
@@ -624,6 +625,7 @@ export class PluginCoordinator {
             this.sourcesCapability,
             args,
             controller.signal,
+            tracker,
           );
         }
         const batchResults: SourceResult[] = [];

@@ -7,14 +7,15 @@
  *   spe run <pluginId> <operation> [jsonArgs] [--plugins-dir <dir>] [--trace]
  *   spe validate <pluginDir | manifest.json>
  *   spe init <pluginId> [--dir <targetDir>]
- *   spe pack <pluginDir> --base-url <url> [--out <file>] [--tags a,b]
- *   spe test <pluginDir> [--fixture <file.json>]
- *   spe dev <pluginDir> [--port <port>]
+ *   spe pack <pluginDir> --base-url <url> [--files a.js,lib/b.js] [--out <file>] [--tags a,b]
+ *   spe test <pluginDir> [--fixture <file.json>] [--trace]
+ *   spe dev <pluginDir> [--port <port>] [--files a.js,lib/b.js]
  *   spe bundle <entry.ts> [--out <plugin.js>]
+ *   spe --help | --version
  */
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 
@@ -30,6 +31,22 @@ import { normalizeSourceResults } from "./results.js";
 import { PluginRuntime } from "./runtime.js";
 
 const RULE = "─".repeat(24);
+const CLI_VERSION = "0.5.0";
+
+const HELP_TEXT = `StreamPluginEngine CLI (spe ${CLI_VERSION}, API v${ENGINE_API_VERSION})
+
+Usage:
+  spe [list] [pluginsDir] [--plugins-dir <dir>]
+  spe run <pluginId> <operation> [jsonArgs] [--plugins-dir <dir>] [--trace]
+  spe validate <pluginDir | manifest.json>
+  spe init <pluginId> [--dir <targetDir>]
+  spe pack <pluginDir> --base-url <url> [--files a.js,lib/b.js] [--out <file>] [--tags a,b]
+  spe test <pluginDir> [--fixture <file.json>] [--trace]
+  spe dev <pluginDir> [--port <port>] [--files a.js,lib/b.js]
+  spe bundle <entry.ts> [--out <plugin.js>]
+  spe --help | -h
+  spe --version | -v
+`;
 
 interface ParsedFlags {
   positional: string[];
@@ -38,9 +55,13 @@ interface ParsedFlags {
   baseUrl?: string;
   out?: string;
   tags?: string;
+  files?: string;
   fixture?: string;
   port?: number;
+  portInvalid?: string;
   trace: boolean;
+  help: boolean;
+  version: boolean;
 }
 
 /**
@@ -49,7 +70,12 @@ interface ParsedFlags {
  */
 function extractFlags(args: string[]): ParsedFlags {
   const positional: string[] = [];
-  const flags: ParsedFlags = { positional, trace: false };
+  const flags: ParsedFlags = {
+    positional,
+    trace: false,
+    help: false,
+    version: false,
+  };
 
   const takeValue = (arg: string, i: number, name: string): { val?: string; skip: boolean } => {
     if (arg === name) {
@@ -65,6 +91,14 @@ function extractFlags(args: string[]): ParsedFlags {
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === undefined) continue;
+    if (arg === "--help" || arg === "-h") {
+      flags.help = true;
+      continue;
+    }
+    if (arg === "--version" || arg === "-v") {
+      flags.version = true;
+      continue;
+    }
     if (arg === "--trace") {
       flags.trace = true;
       continue;
@@ -99,6 +133,12 @@ function extractFlags(args: string[]): ParsedFlags {
       if (tg.skip) i += 1;
       continue;
     }
+    const fl = takeValue(arg, i, "--files");
+    if (fl.val !== undefined) {
+      flags.files = fl.val;
+      if (fl.skip) i += 1;
+      continue;
+    }
     const fx = takeValue(arg, i, "--fixture");
     if (fx.val !== undefined) {
       flags.fixture = fx.val;
@@ -110,6 +150,8 @@ function extractFlags(args: string[]): ParsedFlags {
       const parsed = Number(pt.val);
       if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) {
         flags.port = parsed;
+      } else {
+        flags.portInvalid = pt.val;
       }
       if (pt.skip) i += 1;
       continue;
@@ -291,6 +333,15 @@ async function validatePlugin(target: string): Promise<void> {
             : "(none — unrestricted by the domain gate)"
         }`,
       );
+      if (manifest.mirrors && manifest.mirrors.length > 0) {
+        console.log(`Mirrors (enforced): ${manifest.mirrors.join(", ")}`);
+      }
+      if (manifest.providers && manifest.providers.length > 0) {
+        console.log(`Providers: ${manifest.providers.map((p) => p.id).join(", ")}`);
+      }
+      if (manifest.settings && manifest.settings.length > 0) {
+        console.log(`Settings: ${manifest.settings.length} declared`);
+      }
     }
     if (plugin.status === "loaded") {
       console.log(`Status: OK (the engine can load this plugin)`);
@@ -401,11 +452,57 @@ export const plugin = {
   console.log(`Initialized apiVersion ${ENGINE_API_VERSION} plugin at ${targetDir}`);
 }
 
+async function readBundleFiles(
+  pluginDir: string,
+  entryName: string,
+  filesArg?: string,
+): Promise<Array<{ path: string; content: string }>> {
+  if (!filesArg) return [];
+  const rawList = filesArg
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (rawList.length === 0) return [];
+  const realRoot = await realpath(pluginDir);
+  const entryNorm = path.posix.normalize(entryName.replaceAll("\\", "/")).toLowerCase();
+  const seen = new Set<string>();
+  const out: Array<{ path: string; content: string }> = [];
+  for (const raw of rawList) {
+    if (raw.includes("\\") || raw.startsWith("/") || raw.split("/").some((p) => p === "..")) {
+      throw new Error(`Invalid bundle file path '${raw}' (must be relative forward-slash path)`);
+    }
+    const norm = path.posix.normalize(raw);
+    const lower = norm.toLowerCase();
+    if (norm === "." || lower === "manifest.json" || lower === entryNorm) {
+      throw new Error(`Bundle file '${raw}' collides with manifest.json or entry`);
+    }
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    const candidate = path.resolve(realRoot, norm);
+    const realTarget = await realpath(candidate);
+    const rel = path.relative(realRoot, realTarget);
+    if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error(`Bundle file '${raw}' escapes the plugin directory`);
+    }
+    const content = await readFile(realTarget, "utf8");
+    out.push({ path: norm, content });
+  }
+  return out;
+}
+
+function contentTypeFor(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".js" || ext === ".mjs") return "application/javascript";
+  if (ext === ".json") return "application/json";
+  return "text/plain; charset=utf-8";
+}
+
 async function packPlugin(
   pluginDirArg: string,
   baseUrl: string,
   outArg?: string,
   tagsArg?: string,
+  filesArg?: string,
 ): Promise<void> {
   const pluginDir = path.resolve(pluginDirArg);
   const plugin = await new PluginLoader().loadPlugin(pluginDir);
@@ -416,6 +513,14 @@ async function packPlugin(
   }
   const manifestSource = await readFile(path.join(pluginDir, "manifest.json"), "utf8");
   const entrySource = await readFile(plugin.entryPath, "utf8");
+  let files: Array<{ path: string; content: string }> = [];
+  try {
+    files = await readBundleFiles(pluginDir, plugin.manifest.entry, filesArg);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+    return;
+  }
   const tags = tagsArg
     ? tagsArg
         .split(",")
@@ -428,6 +533,7 @@ async function packPlugin(
     manifestSource,
     baseUrl,
     tags,
+    files,
   });
   const feed = {
     format: REGISTRY_FEED_FORMAT,
@@ -449,10 +555,15 @@ interface FixtureCase {
   operation: string;
   args?: unknown[];
   expectSources?: boolean;
+  expectError?: boolean | string;
   expect?: unknown;
 }
 
-async function testPlugin(pluginDirArg: string, fixtureArg?: string): Promise<void> {
+async function testPlugin(
+  pluginDirArg: string,
+  fixtureArg?: string,
+  showTrace = false,
+): Promise<void> {
   const pluginDir = path.resolve(pluginDirArg);
   const plugin = await new PluginLoader().loadPlugin(pluginDir);
   if (plugin.status !== "loaded" || !plugin.manifest) {
@@ -490,11 +601,31 @@ async function testPlugin(pluginDirArg: string, fixtureArg?: string): Promise<vo
     const tc = cases[i]!;
     const label = tc.name ?? `${tc.operation} #${i + 1}`;
     const res = await runtime.execute(loaded.plugin, tc.operation, tc.args ?? [], {
-      trace: true,
+      trace: showTrace,
     });
+    const traceSuffix =
+      showTrace && res.trace
+        ? ` [http:${res.trace.httpRequests} html:${res.trace.htmlParses}/${res.trace.htmlSelects}/${res.trace.htmlExtracts}]`
+        : "";
+    if (tc.expectError !== undefined && tc.expectError !== false) {
+      if (res.success) {
+        failed += 1;
+        console.log(`FAIL ${label}: expected error, got success${traceSuffix}`);
+      } else if (typeof tc.expectError === "string" && res.error.type !== tc.expectError) {
+        failed += 1;
+        console.log(
+          `FAIL ${label}: expected error ${tc.expectError}, got ${res.error.type}${traceSuffix}`,
+        );
+      } else {
+        console.log(
+          `PASS ${label} (expected ${res.error.type}, ${res.executionTimeMs.toFixed(2)} ms)${traceSuffix}`,
+        );
+      }
+      continue;
+    }
     if (!res.success) {
       failed += 1;
-      console.log(`FAIL ${label}: ${res.error.type}: ${res.error.message}`);
+      console.log(`FAIL ${label}: ${res.error.type}: ${res.error.message}${traceSuffix}`);
       continue;
     }
     try {
@@ -507,11 +638,11 @@ async function testPlugin(pluginDirArg: string, fixtureArg?: string): Promise<vo
       if ("expect" in tc) {
         assert.deepEqual(res.value, tc.expect);
       }
-      console.log(`PASS ${label} (${res.executionTimeMs.toFixed(2)} ms)`);
+      console.log(`PASS ${label} (${res.executionTimeMs.toFixed(2)} ms)${traceSuffix}`);
     } catch (error) {
       failed += 1;
       console.log(
-        `FAIL ${label}: ${error instanceof Error ? error.message : String(error)}`,
+        `FAIL ${label}: ${error instanceof Error ? error.message : String(error)}${traceSuffix}`,
       );
     }
   }
@@ -521,7 +652,11 @@ async function testPlugin(pluginDirArg: string, fixtureArg?: string): Promise<vo
   if (failed > 0) process.exitCode = 1;
 }
 
-async function devServer(pluginDirArg: string, port = 3001): Promise<void> {
+async function devServer(
+  pluginDirArg: string,
+  port = 3001,
+  filesArg?: string,
+): Promise<void> {
   const pluginDir = path.resolve(pluginDirArg);
   const plugin = await new PluginLoader().loadPlugin(pluginDir);
   if (plugin.status !== "loaded" || !plugin.manifest || !plugin.entryPath) {
@@ -532,11 +667,19 @@ async function devServer(pluginDirArg: string, port = 3001): Promise<void> {
   const manifest = plugin.manifest;
   const entryPath = plugin.entryPath;
   const manifestPath = path.join(pluginDir, "manifest.json");
+  const realRoot = await realpath(pluginDir);
 
   const server = createServer((req, res) => {
     void (async () => {
       try {
-        const reqPath = (req.url ?? "/").split("?")[0]!;
+        let reqPath: string;
+        try {
+          reqPath = decodeURIComponent((req.url ?? "/").split("?")[0]!);
+        } catch {
+          res.writeHead(400, { "content-type": "text/plain" });
+          res.end("Bad request");
+          return;
+        }
         if (reqPath === "/registry.json") {
           const [manifestSource, entrySource] = await Promise.all([
             readFile(manifestPath, "utf8"),
@@ -544,11 +687,13 @@ async function devServer(pluginDirArg: string, port = 3001): Promise<void> {
           ]);
           const freshManifest = validateManifest(JSON.parse(manifestSource));
           const activeManifest = freshManifest.ok ? freshManifest.manifest : manifest;
+          const files = await readBundleFiles(pluginDir, activeManifest.entry, filesArg);
           const entry = createRegistryEntry({
             manifest: activeManifest,
             entrySource,
             manifestSource,
             baseUrl: `http://127.0.0.1:${port}`,
+            files,
           });
           res.writeHead(200, { "content-type": "application/json" });
           res.end(
@@ -565,26 +710,44 @@ async function devServer(pluginDirArg: string, port = 3001): Promise<void> {
           );
           return;
         }
-        if (reqPath === "/manifest.json") {
-          const manifestSource = await readFile(manifestPath, "utf8");
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(manifestSource);
+        const relReq = reqPath.replace(/^\/+/, "");
+        if (relReq.length === 0 || relReq.includes("\\") || relReq.split("/").some((p) => p === "..")) {
+          res.writeHead(404, { "content-type": "text/plain" });
+          res.end("Not found");
           return;
         }
-        if (reqPath === `/${manifest.entry}`) {
-          const entrySource = await readFile(entryPath, "utf8");
-          res.writeHead(200, { "content-type": "application/javascript" });
-          res.end(entrySource);
+        const candidate = path.resolve(realRoot, relReq);
+        let realTarget: string;
+        try {
+          realTarget = await realpath(candidate);
+        } catch {
+          res.writeHead(404, { "content-type": "text/plain" });
+          res.end("Not found");
           return;
         }
-        res.writeHead(404, { "content-type": "text/plain" });
-        res.end("Not found");
+        const rel = path.relative(realRoot, realTarget);
+        if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) {
+          res.writeHead(403, { "content-type": "text/plain" });
+          res.end("Forbidden");
+          return;
+        }
+        const data = await readFile(realTarget);
+        res.writeHead(200, { "content-type": contentTypeFor(realTarget) });
+        res.end(data);
       } catch (error) {
         res.writeHead(500, { "content-type": "text/plain" });
         res.end(error instanceof Error ? error.message : String(error));
       }
     })();
   });
+
+  const onStop = (): void => {
+    server.close(() => {
+      process.exitCode = 0;
+    });
+  };
+  process.once("SIGINT", onStop);
+  process.once("SIGTERM", onStop);
 
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   console.log(`Dev registry serving http://127.0.0.1:${port}/registry.json`);
@@ -621,6 +784,19 @@ async function bundlePlugin(entryArg: string, outArg?: string): Promise<void> {
 
 async function main(): Promise<void> {
   const flags = extractFlags(process.argv.slice(2));
+  if (flags.help) {
+    process.stdout.write(HELP_TEXT);
+    return;
+  }
+  if (flags.version) {
+    console.log(`spe ${CLI_VERSION} (apiVersion ${ENGINE_API_VERSION})`);
+    return;
+  }
+  if (flags.portInvalid !== undefined) {
+    console.error(`Invalid port '${flags.portInvalid}': expected integer 1..65535`);
+    process.exitCode = 1;
+    return;
+  }
   const [command, ...rest] = flags.positional;
 
   if (command === "run") {
@@ -662,34 +838,34 @@ async function main(): Promise<void> {
     const pluginDir = rest[0];
     if (!pluginDir || !flags.baseUrl) {
       console.error(
-        "Usage: spe pack <pluginDir> --base-url <url> [--out <file>] [--tags a,b]",
+        "Usage: spe pack <pluginDir> --base-url <url> [--files a.js,lib/b.js] [--out <file>] [--tags a,b]",
       );
       process.exitCode = 1;
       return;
     }
-    await packPlugin(pluginDir, flags.baseUrl, flags.out, flags.tags);
+    await packPlugin(pluginDir, flags.baseUrl, flags.out, flags.tags, flags.files);
     return;
   }
 
   if (command === "test") {
     const pluginDir = rest[0];
     if (!pluginDir) {
-      console.error("Usage: spe test <pluginDir> [--fixture <file.json>]");
+      console.error("Usage: spe test <pluginDir> [--fixture <file.json>] [--trace]");
       process.exitCode = 1;
       return;
     }
-    await testPlugin(pluginDir, flags.fixture);
+    await testPlugin(pluginDir, flags.fixture, flags.trace);
     return;
   }
 
   if (command === "dev") {
     const pluginDir = rest[0];
     if (!pluginDir) {
-      console.error("Usage: spe dev <pluginDir> [--port <port>]");
+      console.error("Usage: spe dev <pluginDir> [--port <port>] [--files a.js,lib/b.js]");
       process.exitCode = 1;
       return;
     }
-    await devServer(pluginDir, flags.port ?? 3001);
+    await devServer(pluginDir, flags.port ?? 3001, flags.files);
     return;
   }
 

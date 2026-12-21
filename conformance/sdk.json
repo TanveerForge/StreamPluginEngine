@@ -1,0 +1,47 @@
+{
+  "base64": [
+    { "text": "", "encoded": "" },
+    { "text": "hello 🌍 café", "encoded": "aGVsbG8g8J+MjSBjYWbDqQ==" }
+  ],
+  "sha256": [
+    { "text": "", "hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
+    { "text": "abc", "hex": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" },
+    { "text": "hello 🌍 café", "hex": "7a353154de6bbdeaec1d31e5e6cdfc3849afd142ed5cc16d327e502c1a862b4b" }
+  ],
+  "hmacSha256": [
+    {
+      "key": "key",
+      "message": "The quick brown fox jumps over the lazy dog",
+      "hex": "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    }
+  ],
+  "query": [
+    { "input": "?a=1&b=two+words&empty=", "expected": { "a": "1", "b": "two words", "empty": "" } }
+  ],
+  "buildUrl": [
+    {
+      "base": "https://ex.test/watch?a=1#frag",
+      "params": { "b": "two words" },
+      "expected": "https://ex.test/watch?a=1&b=two%20words#frag"
+    }
+  ],
+  "m3u8": [
+    {
+      "name": "live media playlist without EXT-X-ENDLIST",
+      "baseUrl": "https://cdn.example/live/index.m3u8",
+      "playlist": "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nchunk1.ts\n#EXTINF:6.0,\nchunk2.ts",
+      "kind": "media",
+      "isLive": true,
+      "segmentCount": 2,
+      "firstUrl": "https://cdn.example/live/chunk1.ts"
+    },
+    {
+      "name": "master playlist with audio track and variants",
+      "baseUrl": "https://cdn.example/vod/master.m3u8",
+      "playlist": "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",URI=\"en.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n1080/index.m3u8",
+      "kind": "master",
+      "variantCount": 1,
+      "firstUrl": "https://cdn.example/vod/1080/index.m3u8"
+    }
+  ]
+}

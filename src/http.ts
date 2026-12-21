@@ -244,6 +244,12 @@ const CROSS_ORIGIN_STRIP_HEADERS = new Set([
   "cookie",
   "proxy-authorization",
 ]);
+/** Request body headers stripped when a 301/302/303 redirect converts POST to GET. */
+const BODY_HEADERS = new Set([
+  "content-length",
+  "content-type",
+  "content-encoding",
+]);
 
 interface CachedHttpResponse {
   response: HttpResponse;
@@ -346,7 +352,7 @@ export class HttpClient {
       this.inflightGets.set(cacheKey, task);
       try {
         const res = await task;
-        if (res.status === 200) {
+        if (res.status === 200 && isCacheableResponse(res.headers)) {
           const ttl = parseCacheTtlMs(res.headers["cache-control"], this.cacheDefaultTtlMs);
           if (ttl > 0) {
             if (this.responseCache.size >= this.cacheMaxEntries) {
@@ -472,6 +478,9 @@ export class HttpClient {
               );
             }
             if (fetchRes.status === 301 || fetchRes.status === 302 || fetchRes.status === 303) {
+              if (method === "POST") {
+                headers = stripBodyHeaders(headers);
+              }
               method = "GET";
               body = undefined;
             }
@@ -540,6 +549,9 @@ export class HttpClient {
             );
           }
           if (status === 301 || status === 302 || status === 303) {
+            if (method === "POST") {
+              headers = stripBodyHeaders(headers);
+            }
             method = "GET";
             body = undefined;
           }
@@ -743,16 +755,36 @@ function hasHeaderCaseInsensitive(headers: Record<string, string>, lowerName: st
 }
 
 function stripSensitiveHeaders(headers: Record<string, string>): Record<string, string> {
+  return stripHeaders(headers, CROSS_ORIGIN_STRIP_HEADERS);
+}
+
+function stripBodyHeaders(headers: Record<string, string>): Record<string, string> {
+  return stripHeaders(headers, BODY_HEADERS);
+}
+
+function stripHeaders(
+  headers: Record<string, string>,
+  names: ReadonlySet<string>,
+): Record<string, string> {
   let changed = false;
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers)) {
-    if (CROSS_ORIGIN_STRIP_HEADERS.has(k.toLowerCase())) {
+    if (names.has(k.toLowerCase())) {
       changed = true;
       continue;
     }
     out[k] = v;
   }
   return changed ? out : headers;
+}
+
+function isCacheableResponse(headers: Record<string, string>): boolean {
+  if (Object.hasOwn(headers, "set-cookie")) return false;
+  const vary = headers.vary;
+  if (vary !== undefined && vary.split(",").some((v) => v.trim() === "*")) {
+    return false;
+  }
+  return true;
 }
 
 function cloneHttpResponse(res: HttpResponse): HttpResponse {

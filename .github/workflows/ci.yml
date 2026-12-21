@@ -55,13 +55,28 @@ jobs:
       # Guards the package.json `exports` map: a consumer importing the
       # published entry point must work, and the internal modules must
       # stay importable through their declared subpaths.
-      - name: Import the public entry point
+      - name: Import the public entry point and subpaths
         run: |
           node --input-type=module -e "
             import * as engine from './dist/src/index.js';
             const names = Object.keys(engine).sort();
-            for (const required of ['PluginManager','PluginRuntime','PluginLoader','validateManifest','normalizeSourceResults','HttpClient','ENGINE_API_VERSION']) {
+            for (const required of [
+              'PluginManager','PluginRuntime','PluginPool','PluginLoader',
+              'validateManifest','normalizeSourceResults','HttpClient',
+              'DnsCache','PluginCoordinator','rankSources','MirrorHealthTracker',
+              'PluginReliabilityTracker','probeTopSources','PluginRegistry',
+              'createRegistryEntry','parseM3u8','sha256HexPure','ENGINE_API_VERSION',
+            ]) {
               if (!names.includes(required)) throw new Error('missing export: ' + required);
+            }
+            for (const sub of [
+              './dist/src/manifest.js','./dist/src/loader.js','./dist/src/manager.js',
+              './dist/src/runtime.js','./dist/src/http.js','./dist/src/network.js',
+              './dist/src/phase5.js','./dist/src/results.js','./dist/src/coordinator.js',
+              './dist/src/store.js','./dist/src/registry.js','./dist/src/sdk.js',
+            ]) {
+              await import(sub);
             }
             console.log('public surface OK:', names.length, 'exports');
           "
+          node dist/src/cli.js --version

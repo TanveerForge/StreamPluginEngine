@@ -227,6 +227,20 @@ const BENCH_PLUGIN_V2 = BENCH_PLUGIN
     const doc = ctx.html.parse(HTML);
     const els = ctx.html.select(doc, "article.item");
     return els.map((el) => ctx.html.extract(el)).length;
+  },
+  htmlSelectOne(ctx) {
+    const doc = ctx.html.parse(HTML);
+    return ctx.html.selectOne(doc, "article.item a.link");
+  },
+  htmlExtractMany(ctx) {
+    const doc = ctx.html.parse(HTML);
+    const els = ctx.html.select(doc, "article.item a.link");
+    return ctx.html.extractMany(els, ["text", "href"]).length;
+  },
+  htmlTextAttr(ctx) {
+    const doc = ctx.html.parse(HTML);
+    const el = ctx.html.selectOne(doc, "article.item a.link");
+    return ctx.html.text(el) + ctx.html.attr(el, "href");
   },`,
   );
 
@@ -335,8 +349,29 @@ const execV2 = (operation, args = []) => async () => {
 };
 await bench("guest: context.html.parse  [v2 handles]", execV2("htmlParse"), { iterations: 300, warmup: 30 });
 await bench("guest: context.html.select [v2 handles]", execV2("htmlSelect"), { iterations: 300, warmup: 30 });
+await bench("guest: context.html.selectOne [v2 handles]", execV2("htmlSelectOne"), { iterations: 300, warmup: 30 });
 await bench("guest: context.html.extract x20 [v2 handles]", execV2("htmlExtract"), { iterations: 200, warmup: 20 });
+await bench("guest: context.html.extractMany x20 [text,href]", execV2("htmlExtractMany"), { iterations: 300, warmup: 30 });
+await bench("guest: context.html.text + attr [v2 handles]", execV2("htmlTextAttr"), { iterations: 300, warmup: 30 });
 report("Guest-side, html API v2 — only handles cross the Wasm boundary (apiVersion 2)");
+
+// --- Pure-JS SDK + PluginPool ---------------------------------------------
+{
+  const { parseM3u8, sha256HexPure } = await import(path.join(distSrc, "sdk.js"));
+  const { PluginPool } = await import(path.join(distSrc, "runtime.js"));
+  const sampleM3u8 =
+    '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English",LANGUAGE="en",URI="en.m3u8"\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\n1080/index.m3u8\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n720/index.m3u8\n';
+  const shaPayload = "a".repeat(256);
+  await bench("sdk: parseM3u8 (master playlist)", () => parseM3u8(sampleM3u8, "https://cdn.example/v/master.m3u8"), { iterations: 1000, warmup: 50 });
+  await bench("sdk: sha256HexPure (256 B)", () => sha256HexPure(shaPayload), { iterations: 1000, warmup: 50 });
+  const pool = new PluginPool(runtimeV2, { maxLoadedPlugins: 4 });
+  await pool.execute(fixtureV2.plugin, "noop");
+  await bench("pool: PluginPool.execute (warm hit)", () => pool.execute(fixtureV2.plugin, "noop"), { iterations: 300, warmup: 30 });
+  report("Pure-JS SDK & PluginPool");
+  pool.clear();
+}
 
 // --- context.store --------------------------------------------------------
 // The design claim: reads never cross the Wasm boundary. These numbers are
@@ -509,6 +544,17 @@ await bench("host: HttpClient.request (loopback)", async () => {
   const res = await client.request(localUrl, { timeoutMs: 10_000 });
   if (res.status !== 200) throw new Error("unexpected status");
 }, { iterations: 100, warmup: 10 });
+const cachedClient = new HttpClient({
+  network: { allowPrivateNetwork: true },
+  cache: { enabled: true, defaultTtlMs: 30_000 },
+});
+await cachedClient.request(localUrl, {}, undefined, { cacheScope: "bench" });
+await bench("host: HttpClient.request (cached GET hit)", async () => {
+  const res = await cachedClient.request(localUrl, {}, undefined, { cacheScope: "bench" });
+  if (res.status !== 200) throw new Error("unexpected status");
+}, { iterations: 500, warmup: 30 });
+client.destroy();
+cachedClient.destroy();
 report("HTTP (local loopback fixture — relative only, machine-dependent)");
 
 // --- Cleanup ---------------------------------------------------------------

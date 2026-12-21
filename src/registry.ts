@@ -439,6 +439,7 @@ export function createRegistryEntry(input: {
   manifestSource: string;
   baseUrl: string;
   tags?: readonly string[];
+  files?: readonly { path: string; content: string }[];
 }): RegistryPluginEntry {
   const base = input.baseUrl.endsWith("/") ? input.baseUrl : `${input.baseUrl}/`;
   const entry: RegistryPluginEntry = {
@@ -454,6 +455,16 @@ export function createRegistryEntry(input: {
   if (input.manifest.description) entry.description = input.manifest.description;
   if (input.manifest.author) entry.author = input.manifest.author;
   if (input.tags && input.tags.length > 0) entry.tags = [...input.tags];
+  if (input.files && input.files.length > 0) {
+    entry.files = input.files.map((file) => {
+      const normalized = path.posix.normalize(file.path.replaceAll("\\", "/"));
+      return {
+        path: normalized,
+        url: `${base}${normalized}`,
+        sha256: sha256Hex(file.content),
+      };
+    });
+  }
   return entry;
 }
 
@@ -471,6 +482,7 @@ export function createRegistryEntry(input: {
  */
 export class PluginRegistry {
   private readonly fetcher: RegistryFetch;
+  private readonly ownedClient: HttpClient | null;
   private readonly logger: (message: string) => void;
   private feed: RegistryFeed | null = null;
   /** Feed URL the current catalog came from (for diagnostics). */
@@ -480,12 +492,14 @@ export class PluginRegistry {
     this.logger = options.logger ?? (() => {});
     if (options.fetch) {
       this.fetcher = options.fetch;
+      this.ownedClient = null;
     } else {
       const client = new HttpClient({
         limits: options.http?.limits,
         network: options.http?.network,
         resolver: options.http?.resolver,
       });
+      this.ownedClient = client;
       this.fetcher = async (url: string) => {
         const response = await client.request(url);
         if (response.status < 200 || response.status >= 300) {
@@ -494,6 +508,11 @@ export class PluginRegistry {
         return response.body;
       };
     }
+  }
+
+  /** Close idle keep-alive sockets owned by the default internal HttpClient. */
+  destroy(): void {
+    this.ownedClient?.destroy();
   }
 
   /** The loaded catalog, or null before a successful `load()`. */

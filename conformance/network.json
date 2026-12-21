@@ -1,0 +1,21 @@
+[
+  { "address": "127.0.0.1", "class": "loopback", "allowed": false },
+  { "address": "::1", "class": "loopback", "allowed": false },
+  { "address": "10.0.0.1", "class": "private", "allowed": false },
+  { "address": "172.16.5.4", "class": "private", "allowed": false },
+  { "address": "192.168.1.10", "class": "private", "allowed": false },
+  { "address": "fc00::1", "class": "private", "allowed": false },
+  { "address": "169.254.169.254", "class": "link-local", "allowed": false },
+  { "address": "fe80::1", "class": "link-local", "allowed": false },
+  { "address": "100.64.0.1", "class": "reserved", "allowed": false },
+  { "address": "0.0.0.0", "class": "reserved", "allowed": false },
+  { "address": "224.0.0.1", "class": "multicast", "allowed": false },
+  { "address": "ff02::1", "class": "multicast", "allowed": false },
+  { "address": "::ffff:127.0.0.1", "class": "loopback", "allowed": false },
+  { "address": "2002:7f00:0001::", "class": "reserved", "allowed": false },
+  { "address": "64:ff9b::7f00:1", "class": "reserved", "allowed": false },
+  { "address": "2001:0::1", "class": "reserved", "allowed": false },
+  { "address": "93.184.216.34", "class": "public", "allowed": true },
+  { "address": "2606:2800:220:1:248:1893:25c8:1946", "class": "public", "allowed": true },
+  { "address": "not-an-ip", "class": null, "allowed": false }
+]
