@@ -27,7 +27,7 @@ jobs:
             for (const sub of [
               './dist/src/manifest.js','./dist/src/loader.js','./dist/src/manager.js',
               './dist/src/runtime.js','./dist/src/http.js','./dist/src/network.js',
-              './dist/src/phase5.js','./dist/src/results.js','./dist/src/coordinator.js',
+              './dist/src/parsing.js','./dist/src/results.js','./dist/src/coordinator.js',
               './dist/src/store.js','./dist/src/store-file.js','./dist/src/registry.js',
               './dist/src/sdk.js','./dist/src/compat.js','./dist/src/crypto-host.js',
             ]) {

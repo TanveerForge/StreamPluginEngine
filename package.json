@@ -48,9 +48,9 @@
       "types": "./dist/src/network.d.ts",
       "import": "./dist/src/network.js"
     },
-    "./phase5": {
-      "types": "./dist/src/phase5.d.ts",
-      "import": "./dist/src/phase5.js"
+    "./parsing": {
+      "types": "./dist/src/parsing.d.ts",
+      "import": "./dist/src/parsing.js"
     },
     "./results": {
       "types": "./dist/src/results.d.ts",

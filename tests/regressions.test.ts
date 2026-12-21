@@ -11,7 +11,7 @@ import { test, type TestContext } from "node:test";
 import { HttpClient, HttpError } from "../src/http.js";
 import { PluginLoader } from "../src/loader.js";
 import { classifyAddress } from "../src/network.js";
-import { extractHtml, extractHtmlDom, parseHtml, parseHtmlDom, selectHtml, selectHtmlDom } from "../src/phase5.js";
+import { extractHtml, extractHtmlDom, parseHtml, parseHtmlDom, selectHtml, selectHtmlDom } from "../src/parsing.js";
 import { PluginRegistry, REGISTRY_FEED_FORMAT, REGISTRY_FEED_VERSION, sha256Hex } from "../src/registry.js";
 import { PluginRuntime } from "../src/runtime.js";
 import { MemoryStoreBackend, PluginStore, STORE_LIMITS } from "../src/store.js";

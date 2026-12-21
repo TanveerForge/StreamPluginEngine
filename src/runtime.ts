@@ -20,7 +20,7 @@
  * is a static guest-side source wrapping the guest's native JSON (no
  * host round-trip, parse never evaluates code); `context.html` is
  * host-side on top of htmlparser2 + css-select + dom-serializer
- * (src/phase5.ts), data-only: no script execution, no resource
+ * (src/parsing.ts), data-only: no script execution, no resource
  * loading, bounded input/node/result limits, structured errors.
  *
  * Isolation model and its limits:
@@ -86,8 +86,8 @@ import {
   selectHtml,
   selectHtmlDom,
   selectOneHtmlDom,
-} from "./phase5.js";
-import type { Phase5ErrorCode } from "./phase5.js";
+} from "./parsing.js";
+import type { Phase5ErrorCode } from "./parsing.js";
 import type {
   ExecutionTrace,
   LoadedPlugin,
@@ -1566,7 +1566,7 @@ export class PluginRuntime {
     }
 
     // context.html — Phase 5. Host-bridged synchronous functions: the
-    // work (parse/select/serialize) happens host-side in src/phase5.ts.
+    // work (parse/select/serialize) happens host-side in src/parsing.ts.
     // Two implementations, chosen by the plugin's declared apiVersion:
     //   - v1 (apiVersion 1 / absent): the document TREE crosses the
     //     boundary in both directions (unchanged since Phase 5).

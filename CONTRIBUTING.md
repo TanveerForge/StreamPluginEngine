@@ -53,7 +53,7 @@ public internet.
 1. Inspect the repository before modifying it.
 2. Run `npm test` before declaring a change complete.
 3. Keep changes small and understandable.
-4. Do not add new phases or new capabilities without an explicit project
+4. Do not add new capabilities without an explicit project
    decision — and never add CAPTCHA/Cloudflare/DRM/authentication bypass,
    browser automation, or in-page JavaScript execution. Those are
    permanently out of scope.

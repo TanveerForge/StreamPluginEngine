@@ -1,5 +1,5 @@
 /**
- * Phase 5: JSON + HTML parsing capabilities (host-side module).
+ * JSON and HTML parsing capabilities (host-side module).
  *
  * This module is pure host logic: it never touches QuickJS, never
  * executes HTML/JavaScript, never follows URLs, never touches the
@@ -892,3 +892,11 @@ export const PHASE5_JSON_GUEST_SOURCE = `(function () {
     },
   };
 })()`;
+
+// Clean primary aliases (PHASE5_* names stay exported for backward compatibility).
+export const PARSING_LIMITS = PHASE5_LIMITS;
+export const PARSING_ERROR_CODES = PHASE5_ERROR_CODES;
+export type ParsingErrorCode = Phase5ErrorCode;
+export type ParsingErrorObject = Phase5ErrorObject;
+export const ParsingError = Phase5Error;
+export const JSON_GUEST_SOURCE = PHASE5_JSON_GUEST_SOURCE;

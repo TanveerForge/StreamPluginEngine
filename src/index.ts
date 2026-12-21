@@ -75,8 +75,12 @@ export type {
 
 export {
   HTML_EXTRACT_FIELDS,
-  PHASE5_LIMITS,
+  JSON_GUEST_SOURCE,
+  PARSING_ERROR_CODES,
+  PARSING_LIMITS,
   PHASE5_ERROR_CODES,
+  PHASE5_LIMITS,
+  ParsingError,
   Phase5Error,
   extractAttrDom,
   extractHtml,
@@ -87,19 +91,21 @@ export {
   selectHtml,
   selectHtmlDom,
   selectOneHtmlDom,
-} from "./phase5.js";
+} from "./parsing.js";
 
 export type {
   HtmlExtractField,
+  ParsingErrorCode,
+  ParsingErrorObject,
   Phase5ErrorCode,
   Phase5ErrorObject,
   HtmlDocument,
   HtmlNode,
   HtmlElement,
   HtmlElementInfo,
-} from "./phase5.js";
+} from "./parsing.js";
 
-export type { PluginJson, PluginHtml, PluginHtml2 } from "./phase5-types.js";
+export type { PluginJson, PluginHtml, PluginHtml2 } from "./parsing-types.js";
 
 export {
   RESULT_LIMITS,

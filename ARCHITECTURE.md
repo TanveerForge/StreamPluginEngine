@@ -237,7 +237,7 @@ turn HTTP responses into structured data; the engine — not the plugin —
 owns all parsing.
 
 - **`context.json` (guest-side).** A small static engine-authored source
-  (`PHASE5_JSON_GUEST_SOURCE` in `src/phase5.ts`) is evaluated into the
+  (`JSON_GUEST_SOURCE` / `PHASE5_JSON_GUEST_SOURCE` in `src/parsing.ts`) is evaluated into the
   guest once per operation. It wraps the guest's native JSON, so no value
   crosses the Wasm boundary for JSON work: `parse(text)` never evaluates
   code, and `stringify(value)` reports circular structures as a structured

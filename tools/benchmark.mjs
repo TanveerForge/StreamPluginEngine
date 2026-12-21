@@ -31,7 +31,7 @@ const distSrc = path.join(repoRoot, "dist", "src");
 
 const { PluginRuntime } = await import(path.join(distSrc, "runtime.js"));
 const { HttpClient } = await import(path.join(distSrc, "http.js"));
-const { parseHtml, selectHtml, extractHtml } = await import(path.join(distSrc, "phase5.js"));
+const { parseHtml, selectHtml, extractHtml } = await import(path.join(distSrc, "parsing.js"));
 const { normalizeSourceResults } = await import(path.join(distSrc, "results.js"));
 const {
   aesCbcDecrypt,

@@ -1,6 +1,6 @@
 /**
- * Phase 5 — host-level unit tests for the pure parsing functions
- * (src/phase5.ts). These run entirely on the host (no QuickJS), so they
+ * Host-level unit tests for the pure HTML/JSON parsing functions
+ * in src/parsing.ts. These run entirely on the host (no QuickJS), so they
  * verify the parser/selector/serializer behavior directly and quickly.
  */
 import assert from "node:assert/strict";
@@ -14,14 +14,14 @@ import {
   isStackExhaustion,
   parseHtml,
   selectHtml,
-} from "../src/phase5.js";
+} from "../src/parsing.js";
 import type {
   HtmlComment,
   HtmlDocument,
   HtmlElement,
   HtmlNode,
   HtmlText,
-} from "../src/phase5.js";
+} from "../src/parsing.js";
 
 // --- small type-safe helpers (strict index access) -------------------------
 

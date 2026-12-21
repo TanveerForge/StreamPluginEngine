@@ -1,8 +1,8 @@
 /**
- * Phase 5 parsing API types (the guest-facing context surface).
+ * JSON and HTML parsing API types (the guest-facing context surface).
  *
  * Error contract — structured `{ code, message }` objects, never host
- * stack traces (see PHASE5_ERROR_CODES in src/phase5.ts):
+ * stack traces (see PARSING_ERROR_CODES in src/parsing.ts):
  * - `context.json.parse` / `context.json.stringify` are SYNCHRONOUS and
  *   THROW a structured error object on failure — catch it in the plugin.
  * - `context.html.parse` / `select` / `extract` return their value
