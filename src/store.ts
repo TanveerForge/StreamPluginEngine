@@ -512,6 +512,58 @@ export function findSetting(
   return settings?.find((setting) => setting.key === key);
 }
 
+/**
+ * Validate a candidate value against a numeric setting's `min`/`max` bounds.
+ * Returns a human-readable error message when out of range, or `null` when fine.
+ */
+export function checkSettingBounds(
+  setting: PluginSetting | undefined,
+  value: unknown,
+): string | null {
+  if (!setting || setting.type !== "number" || typeof value !== "number" || !Number.isFinite(value)) {
+    return null;
+  }
+  if (setting.min !== undefined && value < setting.min) {
+    return `Setting '${setting.key}' must be >= ${setting.min} (got ${value})`;
+  }
+  if (setting.max !== undefined && value > setting.max) {
+    return `Setting '${setting.key}' must be <= ${setting.max} (got ${value})`;
+  }
+  return null;
+}
+
+/**
+ * Evaluate conditional `visibleWhen` rules across declared settings so
+ * every host UI (StormStream Flutter, CLI, desktop) shows the exact same
+ * active fields. Supports chained dependencies (a hidden parent hides
+ * its children).
+ */
+export function resolveVisibleSettings(
+  settings: readonly PluginSetting[] | undefined,
+  currentValues: Readonly<Record<string, unknown>> = {},
+): PluginSetting[] {
+  if (!settings || settings.length === 0) return [];
+  const byKey = new Map<string, PluginSetting>();
+  for (const s of settings) byKey.set(s.key, s);
+
+  const valueOf = (s: PluginSetting): unknown =>
+    Object.prototype.hasOwnProperty.call(currentValues, s.key)
+      ? currentValues[s.key]
+      : s.default;
+
+  const isVisible = (s: PluginSetting, visiting: Set<string>): boolean => {
+    if (!s.visibleWhen) return true;
+    if (visiting.has(s.key)) return false;
+    visiting.add(s.key);
+    const parent = byKey.get(s.visibleWhen.key);
+    if (!parent) return false;
+    if (!isVisible(parent, visiting)) return false;
+    return valueOf(parent) === s.visibleWhen.equals;
+  };
+
+  return settings.filter((s) => isVisible(s, new Set()));
+}
+
 /** Creates a store for a manifest, wiring its declared defaults. */
 export function createPluginStore(
   pluginId: string,

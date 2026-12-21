@@ -47,7 +47,19 @@ import type {
   Element as DomElement,
 } from "domhandler";
 import { getQuickJS, shouldInterruptAfterDeadline } from "quickjs-emscripten";
-import { createPluginStore, findSetting } from "./store.js";
+import { checkSettingBounds, createPluginStore, findSetting } from "./store.js";
+import {
+  CryptoError,
+  nativeAesCbcDecryptHex,
+  nativeAesCbcEncryptHex,
+  nativeAesCtrCryptHex,
+  nativeBase64Decode,
+  nativeBase64Encode,
+  nativeConstantTimeEqual,
+  nativeHmacSha256Hex,
+  nativePbkdf2Sha256Hex,
+  nativeSha256Hex,
+} from "./crypto-host.js";
 import type { PluginStore, StoreBackend } from "./store.js";
 import { MemoryStoreBackend } from "./store.js";
 import type {
@@ -522,6 +534,8 @@ export class PluginRuntime {
   private readonly maxInFlightPerPlugin: number;
   /** Storage behind `context.store` for every plugin this runtime loads. */
   private readonly storeBackend: StoreBackend;
+  /** Opt-in OpenSSL-accelerated `context.crypto` (default false). */
+  private readonly enableNativeCrypto: boolean;
 
   constructor(options: PluginRuntimeOptions = {}) {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -543,6 +557,7 @@ export class PluginRuntime {
     this.maxInFlightPerPlugin =
       options.http?.maxInFlightPerPlugin ?? DEFAULT_MAX_INFLIGHT_PER_PLUGIN;
     this.storeBackend = options.storeBackend ?? DEFAULT_STORE_BACKEND;
+    this.enableNativeCrypto = options.enableNativeCrypto === true;
   }
 
   /**
@@ -1434,6 +1449,18 @@ export class PluginRuntime {
               tracked,
             );
           }
+          const boundsProblem = checkSettingBounds(
+            findSetting(handle.manifest.settings, key),
+            value,
+          );
+          if (boundsProblem) {
+            return this.phase5Rejected(
+              handle,
+              "STORE_INVALID_VALUE",
+              boundsProblem,
+              tracked,
+            );
+          }
           const result = handle.store.set(key, value);
           if (!result.ok) {
             return this.phase5Rejected(
@@ -1611,7 +1638,116 @@ export class PluginRuntime {
       context.setProp(contextObject, "html", htmlObject);
     }
 
+    if (this.enableNativeCrypto) {
+      context.setProp(
+        contextObject,
+        "crypto",
+        this.buildCryptoObject(context, handle, tracked),
+      );
+    }
+
     return contextObject;
+  }
+
+  /**
+   * Build the opt-in OpenSSL-accelerated `context.crypto` object.
+   * Only attached when `PluginRuntimeOptions.enableNativeCrypto === true`.
+   */
+  private buildCryptoObject(
+    context: QuickJSContext,
+    handle: LoadedPluginHandle,
+    tracked: Disposable[],
+  ): QuickJSHandle {
+    const track = (h: QuickJSHandle): QuickJSHandle => {
+      tracked.push(h);
+      return h;
+    };
+    const obj = track(context.newObject());
+    const wrap = (
+      name: string,
+      fn: (...args: QuickJSHandle[]) => string | boolean,
+    ): QuickJSHandle =>
+      track(
+        context.newFunction(name, (...args: QuickJSHandle[]) => {
+          try {
+            const out = fn(...args);
+            if (typeof out === "boolean") {
+              return out ? context.true : context.false;
+            }
+            return track(context.newString(out));
+          } catch (err) {
+            if (err instanceof CryptoError) {
+              return this.phase5Rejected(handle, err.code, err.message, tracked);
+            }
+            return this.phase5Rejected(
+              handle,
+              "CRYPTO_OPERATION_FAILED",
+              "Cryptographic operation failed",
+              tracked,
+            );
+          }
+        }),
+      );
+    const str = (h: QuickJSHandle | undefined): string =>
+      this.readString(context, h) ?? "";
+
+    context.setProp(obj, "sha256", wrap("sha256", (t) => nativeSha256Hex(str(t))));
+    context.setProp(
+      obj,
+      "hmacSha256",
+      wrap("hmacSha256", (k, m) => nativeHmacSha256Hex(str(k), str(m))),
+    );
+    context.setProp(
+      obj,
+      "aesCbcEncrypt",
+      wrap("aesCbcEncrypt", (k, iv, pt) =>
+        nativeAesCbcEncryptHex(str(k), str(iv), str(pt)),
+      ),
+    );
+    context.setProp(
+      obj,
+      "aesCbcDecrypt",
+      wrap("aesCbcDecrypt", (k, iv, ct) =>
+        nativeAesCbcDecryptHex(str(k), str(iv), str(ct)),
+      ),
+    );
+    context.setProp(
+      obj,
+      "aesCtrCrypt",
+      wrap("aesCtrCrypt", (k, ctr, inp) =>
+        nativeAesCtrCryptHex(str(k), str(ctr), str(inp)),
+      ),
+    );
+    context.setProp(
+      obj,
+      "pbkdf2Sha256",
+      wrap("pbkdf2Sha256", (pw, salt, iter, len) => {
+        const it = this.readValue(context, iter);
+        const kl = this.readValue(context, len);
+        return nativePbkdf2Sha256Hex(
+          str(pw),
+          str(salt),
+          typeof it === "number" ? it : -1,
+          typeof kl === "number" ? kl : -1,
+        );
+      }),
+    );
+    context.setProp(
+      obj,
+      "base64Encode",
+      wrap("base64Encode", (t) => nativeBase64Encode(str(t))),
+    );
+    context.setProp(
+      obj,
+      "base64Decode",
+      wrap("base64Decode", (t) => nativeBase64Decode(str(t))),
+    );
+    context.setProp(
+      obj,
+      "constantTimeEqual",
+      wrap("constantTimeEqual", (a, b) => nativeConstantTimeEqual(str(a), str(b))),
+    );
+    return obj;
   }
 
   // ------------------------------------------------------------------

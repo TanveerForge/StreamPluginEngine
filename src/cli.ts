@@ -15,7 +15,7 @@
  */
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 
@@ -39,8 +39,9 @@ Usage:
   spe [list] [pluginsDir] [--plugins-dir <dir>]
   spe run <pluginId> <operation> [jsonArgs] [--plugins-dir <dir>] [--trace]
   spe validate <pluginDir | manifest.json>
-  spe init <pluginId> [--dir <targetDir>]
-  spe pack <pluginDir> --base-url <url> [--files a.js,lib/b.js] [--out <file>] [--tags a,b]
+  spe init <pluginId> [--dir <targetDir>] [--template single|multi]
+  spe pack <pluginDir> --base-url <url> [--files a.js,lib/b.js | --auto-files] [--out <file>] [--tags a,b]
+  spe repo build <pluginsDir> --base-url <url> [--out <file>]
   spe test <pluginDir> [--fixture <file.json>] [--trace]
   spe dev <pluginDir> [--port <port>] [--files a.js,lib/b.js]
   spe bundle <entry.ts> [--out <plugin.js>]
@@ -52,10 +53,12 @@ interface ParsedFlags {
   positional: string[];
   pluginsDir?: string;
   dir?: string;
+  template?: string;
   baseUrl?: string;
   out?: string;
   tags?: string;
   files?: string;
+  autoFiles: boolean;
   fixture?: string;
   port?: number;
   portInvalid?: string;
@@ -72,6 +75,7 @@ function extractFlags(args: string[]): ParsedFlags {
   const positional: string[] = [];
   const flags: ParsedFlags = {
     positional,
+    autoFiles: false,
     trace: false,
     help: false,
     version: false,
@@ -103,6 +107,10 @@ function extractFlags(args: string[]): ParsedFlags {
       flags.trace = true;
       continue;
     }
+    if (arg === "--auto-files") {
+      flags.autoFiles = true;
+      continue;
+    }
     const pd = takeValue(arg, i, "--plugins-dir");
     if (pd.val !== undefined) {
       flags.pluginsDir = pd.val;
@@ -113,6 +121,12 @@ function extractFlags(args: string[]): ParsedFlags {
     if (dr.val !== undefined) {
       flags.dir = dr.val;
       if (dr.skip) i += 1;
+      continue;
+    }
+    const tp = takeValue(arg, i, "--template");
+    if (tp.val !== undefined) {
+      flags.template = tp.val;
+      if (tp.skip) i += 1;
       continue;
     }
     const bu = takeValue(arg, i, "--base-url");
@@ -340,7 +354,10 @@ async function validatePlugin(target: string): Promise<void> {
         console.log(`Providers: ${manifest.providers.map((p) => p.id).join(", ")}`);
       }
       if (manifest.settings && manifest.settings.length > 0) {
-        console.log(`Settings: ${manifest.settings.length} declared`);
+        const condCount = manifest.settings.filter((s) => s.visibleWhen !== undefined).length;
+        console.log(
+          `Settings: ${manifest.settings.length} declared${condCount > 0 ? ` (${condCount} conditional)` : ""}`,
+        );
       }
     }
     if (plugin.status === "loaded") {
@@ -382,7 +399,16 @@ async function validatePlugin(target: string): Promise<void> {
   process.exitCode = 1;
 }
 
-async function initPlugin(pluginId: string, dirArg?: string): Promise<void> {
+async function initPlugin(
+  pluginId: string,
+  dirArg?: string,
+  template = "single",
+): Promise<void> {
+  if (template !== "single" && template !== "multi") {
+    console.error(`Invalid template '${template}': expected 'single' or 'multi'`);
+    process.exitCode = 1;
+    return;
+  }
   const targetDir = path.resolve(dirArg ?? path.join("plugins", pluginId));
   const manifest = {
     id: pluginId,
@@ -399,7 +425,92 @@ async function initPlugin(pluginId: string, dirArg?: string): Promise<void> {
     return;
   }
 
-  const pluginSource = `// StreamPluginEngine apiVersion ${ENGINE_API_VERSION} plugin template.
+  await mkdir(targetDir, { recursive: true });
+
+  if (template === "multi") {
+    await writeFile(
+      path.join(targetDir, "search.js"),
+      `export function search(queryOrContext, maybeContext) {
+  const context = maybeContext || queryOrContext;
+  const query = maybeContext ? queryOrContext : undefined;
+  const html = query && typeof query.html === "string"
+    ? query.html
+    : '<a class="item" href="https://example.com/movie/1">Demo Movie</a>';
+  const doc = context.html.parse(html);
+  const rows = context.html.extractMany(context.html.select(doc, "a.item"), ["text", "href"]);
+  return rows.map((row, idx) => ({
+    id: "${pluginId}-search-" + idx,
+    title: row.text || "Result " + idx,
+    type: "search",
+    url: row.href || "https://example.com/movie/" + idx,
+  }));
+}
+`,
+      "utf8",
+    );
+    await writeFile(
+      path.join(targetDir, "details.js"),
+      `export function getDetails(idOrContext, maybeContext) {
+  const id = maybeContext ? idOrContext : "demo-1";
+  return [{
+    id: String(id),
+    title: "Demo Details",
+    type: "movie",
+    url: "https://example.com/movie/" + encodeURIComponent(String(id)),
+  }];
+}
+`,
+      "utf8",
+    );
+    await writeFile(
+      path.join(targetDir, "episodes.js"),
+      `export function getEpisodes() {
+  return [{
+    id: "${pluginId}-ep-1",
+    title: "Episode 1",
+    type: "episode",
+    url: "https://example.com/episode/1",
+  }];
+}
+`,
+      "utf8",
+    );
+    await writeFile(
+      path.join(targetDir, "sources.js"),
+      `export function sources(queryOrContext, maybeContext) {
+  const context = maybeContext || queryOrContext;
+  const query = maybeContext ? queryOrContext : undefined;
+  const html = query && typeof query.html === "string"
+    ? query.html
+    : '<a class="item" href="https://example.com/stream.m3u8">Demo 1080p</a>';
+  const doc = context.html.parse(html);
+  const rows = context.html.extractMany(context.html.select(doc, "a.item"), ["text", "href"]);
+  return rows.map((row, idx) => ({
+    id: "${pluginId}-" + idx,
+    title: row.text || "Stream " + idx,
+    type: "source",
+    url: row.href || "https://example.com/stream.m3u8",
+    quality: "1080p",
+    format: "m3u8",
+  }));
+}
+`,
+      "utf8",
+    );
+    await writeFile(
+      path.join(targetDir, "plugin.js"),
+      `// Modular apiVersion ${ENGINE_API_VERSION} plugin (Vega-style per-capability modules).
+import { search } from "./search.js";
+import { getDetails } from "./details.js";
+import { getEpisodes } from "./episodes.js";
+import { sources } from "./sources.js";
+
+export const plugin = { search, getDetails, getEpisodes, sources };
+`,
+      "utf8",
+    );
+  } else {
+    const pluginSource = `// StreamPluginEngine apiVersion ${ENGINE_API_VERSION} plugin template.
 // Uses host-side HTML handles (parse -> select -> extractMany/text/attr)
 // for maximum speed and zero guest tree allocation.
 export const plugin = {
@@ -423,6 +534,8 @@ export const plugin = {
   },
 };
 `;
+    await writeFile(path.join(targetDir, "plugin.js"), pluginSource, "utf8");
+  }
 
   const fixture = [
     {
@@ -437,19 +550,19 @@ export const plugin = {
     },
   ];
 
-  await mkdir(targetDir, { recursive: true });
   await writeFile(
     path.join(targetDir, "manifest.json"),
     `${JSON.stringify(manifest, null, 2)}\n`,
     "utf8",
   );
-  await writeFile(path.join(targetDir, "plugin.js"), pluginSource, "utf8");
   await writeFile(
     path.join(targetDir, "fixture.json"),
     `${JSON.stringify(fixture, null, 2)}\n`,
     "utf8",
   );
-  console.log(`Initialized apiVersion ${ENGINE_API_VERSION} plugin at ${targetDir}`);
+  console.log(
+    `Initialized apiVersion ${ENGINE_API_VERSION} (${template}) plugin at ${targetDir}`,
+  );
 }
 
 async function readBundleFiles(
@@ -497,12 +610,45 @@ function contentTypeFor(filePath: string): string {
   return "text/plain; charset=utf-8";
 }
 
+async function discoverBundleFiles(
+  pluginDir: string,
+  entryName: string,
+): Promise<Array<{ path: string; content: string }>> {
+  const realRoot = await realpath(pluginDir);
+  const entryNorm = path.posix.normalize(entryName.replaceAll("\\", "/")).toLowerCase();
+  const out: Array<{ path: string; content: string }> = [];
+
+  const walk = async (dir: string): Promise<void> => {
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const item of entries) {
+      if (item.name.startsWith(".") || item.name === "node_modules") continue;
+      const full = path.join(dir, item.name);
+      if (item.isSymbolicLink()) continue;
+      if (item.isDirectory()) {
+        await walk(full);
+        continue;
+      }
+      if (!item.isFile()) continue;
+      const ext = path.extname(item.name).toLowerCase();
+      if (ext !== ".js" && ext !== ".mjs") continue;
+      const rel = path.relative(realRoot, full).split(path.sep).join("/");
+      const lower = rel.toLowerCase();
+      if (lower === "manifest.json" || lower === entryNorm) continue;
+      out.push({ path: rel, content: await readFile(full, "utf8") });
+    }
+  };
+  await walk(realRoot);
+  out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return out;
+}
+
 async function packPlugin(
   pluginDirArg: string,
   baseUrl: string,
   outArg?: string,
   tagsArg?: string,
   filesArg?: string,
+  autoFiles = false,
 ): Promise<void> {
   const pluginDir = path.resolve(pluginDirArg);
   const plugin = await new PluginLoader().loadPlugin(pluginDir);
@@ -515,7 +661,9 @@ async function packPlugin(
   const entrySource = await readFile(plugin.entryPath, "utf8");
   let files: Array<{ path: string; content: string }> = [];
   try {
-    files = await readBundleFiles(pluginDir, plugin.manifest.entry, filesArg);
+    files = autoFiles
+      ? await discoverBundleFiles(pluginDir, plugin.manifest.entry)
+      : await readBundleFiles(pluginDir, plugin.manifest.entry, filesArg);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
@@ -545,6 +693,66 @@ async function packPlugin(
     const outPath = path.resolve(outArg);
     await writeFile(outPath, json, "utf8");
     console.log(`Wrote registry feed with sha256 + manifestSha256 to ${outPath}`);
+  } else {
+    process.stdout.write(json);
+  }
+}
+
+async function buildRepoFeed(
+  pluginsDirArg: string,
+  baseUrl: string,
+  outArg?: string,
+): Promise<void> {
+  const pluginsDir = path.resolve(pluginsDirArg);
+  const manager = new PluginManager();
+  try {
+    await manager.discoverPlugins(pluginsDir);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+    return;
+  }
+  const problems = manager.getProblems();
+  if (problems.length > 0) {
+    console.error(
+      `Refusing to build repo feed with invalid plugins: ${problems.map((p) => p.pluginPath).join(", ")}`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+  const base = baseUrl.endsWith("/") ? baseUrl.slice(0, -1) : baseUrl;
+  const entries = [];
+  for (const plugin of manager.listPlugins()) {
+    if (!plugin.manifest || !plugin.entryPath) continue;
+    const manifestSource = await readFile(path.join(plugin.pluginPath, "manifest.json"), "utf8");
+    const entrySource = await readFile(plugin.entryPath, "utf8");
+    const files = await discoverBundleFiles(plugin.pluginPath, plugin.manifest.entry);
+    const folder = path.basename(plugin.pluginPath);
+    entries.push(
+      createRegistryEntry({
+        manifest: plugin.manifest,
+        entrySource,
+        manifestSource,
+        baseUrl: `${base}/${folder}`,
+        files,
+      }),
+    );
+  }
+  if (entries.length === 0) {
+    console.error(`No valid plugins found in ${pluginsDir}`);
+    process.exitCode = 1;
+    return;
+  }
+  const feed = {
+    format: REGISTRY_FEED_FORMAT,
+    version: REGISTRY_FEED_VERSION,
+    plugins: entries,
+  };
+  const json = `${JSON.stringify(feed, null, 2)}\n`;
+  if (outArg) {
+    const outPath = path.resolve(outArg);
+    await writeFile(outPath, json, "utf8");
+    console.log(`Built repository feed (${entries.length} plugins) at ${outPath}`);
   } else {
     process.stdout.write(json);
   }
@@ -826,11 +1034,11 @@ async function main(): Promise<void> {
   if (command === "init") {
     const pluginId = rest[0];
     if (!pluginId) {
-      console.error("Usage: spe init <pluginId> [--dir <targetDir>]");
+      console.error("Usage: spe init <pluginId> [--dir <targetDir>] [--template single|multi]");
       process.exitCode = 1;
       return;
     }
-    await initPlugin(pluginId, flags.dir);
+    await initPlugin(pluginId, flags.dir, flags.template ?? "single");
     return;
   }
 
@@ -838,12 +1046,30 @@ async function main(): Promise<void> {
     const pluginDir = rest[0];
     if (!pluginDir || !flags.baseUrl) {
       console.error(
-        "Usage: spe pack <pluginDir> --base-url <url> [--files a.js,lib/b.js] [--out <file>] [--tags a,b]",
+        "Usage: spe pack <pluginDir> --base-url <url> [--files a.js,lib/b.js | --auto-files] [--out <file>] [--tags a,b]",
       );
       process.exitCode = 1;
       return;
     }
-    await packPlugin(pluginDir, flags.baseUrl, flags.out, flags.tags, flags.files);
+    await packPlugin(
+      pluginDir,
+      flags.baseUrl,
+      flags.out,
+      flags.tags,
+      flags.files,
+      flags.autoFiles,
+    );
+    return;
+  }
+
+  if (command === "repo") {
+    const [sub, pluginsDir] = rest;
+    if (sub !== "build" || !pluginsDir || !flags.baseUrl) {
+      console.error("Usage: spe repo build <pluginsDir> --base-url <url> [--out <file>]");
+      process.exitCode = 1;
+      return;
+    }
+    await buildRepoFeed(pluginsDir, flags.baseUrl, flags.out);
     return;
   }
 

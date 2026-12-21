@@ -32,14 +32,41 @@ engine reports the contract revision it implements as `ENGINE_API_VERSION`.
   multi-file `files[]` bundles, `createRegistryEntry()` (including
   `files[]`), `fetchMirrorDelta()`, and `PluginRegistry.destroy()`.
 - **Pure-JS SDK & conformance:** `stream-plugin-engine/sdk` (`base64Encode`,
-  `base64Decode`, `sha256HexPure`, `hmacSha256Hex`, `parseQueryString`,
-  `buildUrl`, `parseM3u8`) and 7 cross-language JSON suites under
+  `base64Decode`, `sha256HexPure`, `hmacSha256Hex`, `utf8ToBytes`,
+  `bytesToUtf8`, `hexEncode`, `hexDecode`, `constantTimeEqual`,
+  `aesCbcEncrypt`, `aesCbcDecrypt`, `aesCtrCrypt`, `pbkdf2Sha256`,
+  `parseQueryString`, `buildUrl`, RFC 3986 `resolveUrl`, `parseSetCookie`,
+  `parseM3u8`, `createHtmlHelper`) and 9 cross-language JSON suites under
   `conformance/` (`manifest`, `domains`, `results`, `network`, `store`,
-  `registry`, `sdk`) verified by `tests/conformance.test.ts`.
-- **`spe` CLI:** `init`, `pack --files`, `test --trace` (with
-  `expectError`), `dev --files` (realpath-contained multi-file serving +
-  graceful `SIGINT`/`SIGTERM`), `bundle`, `run --trace`, `validate`
-  (mirrors/providers/settings summary), `--help`, and `--version`.
+  `registry`, `sdk`, `compat`, `settings`) verified by
+  `tests/conformance.test.ts`.
+- **Opt-in OpenSSL host crypto (`stream-plugin-engine/crypto`):**
+  `enableNativeCrypto?: boolean` on `PluginRuntimeOptions` (default
+  `false` so the default sandbox surface is unchanged) exposing
+  bounded AES-128/192/256-CBC/CTR, SHA-256, HMAC-SHA-256,
+  PBKDF2-SHA-256, Base64, and `constantTimeEqual` via `context.crypto`
+  with structured `CRYPTO_*` error codes (**63× faster** AES-CBC,
+  **100× faster** PBKDF2-SHA-256 in `benchmarks/v0.5.0.txt`).
+- **Zero-I/O compat adapters (`stream-plugin-engine/compat`):**
+  `isStremioManifest`, `adaptStremioManifest`,
+  `stremioStreamsToSourceResults`, `stremioMetasToSourceResults`,
+  `adaptVegaStreams`, `adaptVegaSettings`, and `adaptNuvioStreams`
+  routing strictly through `validateManifest()` and
+  `normalizeSourceResults()` (filtering non-`http(s)` URLs so one bad
+  entry never poisons valid streams).
+- **Conditional/ranged settings & multi-repo collections:**
+  `PluginSetting` supports `group`, `placeholder`, `min`, `max`, `step`,
+  and cycle-checked `visibleWhen`, enforced on `store.set()` and
+  evaluated via `resolveVisibleSettings()`. `PluginRegistry` adds
+  `REGISTRY_COLLECTION_FORMAT`/`VERSION`, `validateRegistryCollection()`,
+  parallel error-isolated `loadCollection()`, and rollback-safe
+  `updateAll()`.
+- **`spe` CLI:** `init [--template single|multi]`, `pack --files |
+  --auto-files`, `repo build`, `test --trace` (with `expectError`),
+  `dev --files` (realpath-contained multi-file serving + graceful
+  `SIGINT`/`SIGTERM`), `bundle`, `run --trace`, `validate`
+  (mirrors/providers/settings + conditional count), `--help`, and
+  `--version`.
 - **Benchmarks:** updated `tools/benchmark.mjs` and checked in
   `benchmarks/v0.5.0.txt`.
 

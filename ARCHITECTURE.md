@@ -620,7 +620,12 @@ No new runtime phase (`ENGINE_PHASE` stays 6, `ENGINE_API_VERSION` stays 2):
   `fetchMirrorDelta()`, `PluginRegistry.destroy()`, and symlink `realpath`
   confinement in `PluginLoader`/`PluginRuntime`/`spe dev`.
 - **Portability & DX:** pure-JS `src/sdk.ts` (`stream-plugin-engine/sdk`),
-  7 `conformance/*.json` suites verified by `tests/conformance.test.ts`,
+  9 `conformance/*.json` suites verified by `tests/conformance.test.ts`,
+  plus opt-in OpenSSL host crypto (`src/crypto-host.ts`, default `false`),
+  zero-I/O Stremio/Vega/Nuvio adapters (`src/compat.ts`), ranged/conditional
+  settings (`resolveVisibleSettings`/`checkSettingBounds`), multi-repo
+  collections (`loadCollection`/`updateAll`), Cheerio-like `createHtmlHelper`,
+  and `spe` (`init --template multi`, `pack --auto-files`, `repo build`),
   and the `spe` CLI (`list`, `run --trace`, `validate`, `init`,
   `pack --files`, `test --trace`, `dev --files`, `bundle`, `--help`,
   `--version`).

@@ -36,6 +36,14 @@ import type { PluginStoreSurface, StoreBackend } from "./store.js";
  *
  * Version history: 1 = `settings` + `mirrors` (engine 0.4.0).
  */
+/** Conditional visibility rule evaluated by settings UIs. */
+export interface PluginSettingCondition {
+  /** Another setting key declared in the same manifest. */
+  key: string;
+  /** Required value of that setting for this field to be visible. */
+  equals: string | number | boolean;
+}
+
 export interface PluginSetting {
   /** Store key. Same rules as `context.store`: [A-Za-z0-9._-], <= 64. */
   key: string;
@@ -55,6 +63,18 @@ export interface PluginSetting {
   description?: string;
   /** Allowed values for `type: "select"` (2-16 entries). */
   options?: readonly string[];
+  /** Optional UI section/tab grouping label. */
+  group?: string;
+  /** Optional input placeholder hint (for `string`/`number`). */
+  placeholder?: string;
+  /** Minimum value for `type: "number"`. */
+  min?: number;
+  /** Maximum value for `type: "number"`. */
+  max?: number;
+  /** Step increment for `type: "number"` (> 0). */
+  step?: number;
+  /** Show this setting only when another setting matches `equals`. */
+  visibleWhen?: PluginSettingCondition;
 }
 
 export interface PluginSubProvider {
@@ -524,4 +544,11 @@ export interface PluginRuntimeOptions {
    * can reach storage only through the validated `context.store` surface.
    */
   storeBackend?: StoreBackend;
+  /**
+   * Opt-in OpenSSL-accelerated `context.crypto` capability (AES-128/192/256
+   * CBC/CTR, SHA-256, HMAC-SHA-256, PBKDF2-SHA-256, Base64, constant-time
+   * compare) with strict input & iteration caps. Default `false` so the
+   * default plugin context surface stays unchanged.
+   */
+  enableNativeCrypto?: boolean;
 }

@@ -148,10 +148,12 @@ export type {
 } from "./coordinator.js";
 
 export {
+  checkSettingBounds,
   createPluginStore,
   isValidStoreKey,
   MemoryStoreBackend,
   PluginStore,
+  resolveVisibleSettings,
   sanitizeStoreValue,
   settingsDefaults,
   STORE_ERROR_CODES,
@@ -168,17 +170,23 @@ export {
   compareVersions,
   createRegistryEntry,
   PluginRegistry,
+  REGISTRY_COLLECTION_FORMAT,
+  REGISTRY_COLLECTION_VERSION,
   REGISTRY_ERROR_CODES,
   REGISTRY_FEED_FORMAT,
   REGISTRY_FEED_VERSION,
   sha256Hex,
+  validateRegistryCollection,
   validateRegistryFeed,
 } from "./registry.js";
 export type {
+  CollectionLoadResult,
+  CollectionValidation,
   InstalledPlugin,
   MirrorDelta,
   PluginRegistryOptions,
   RegistryBundleFile,
+  RegistryCollection,
   RegistryError,
   RegistryErrorCode,
   RegistryFeed,
@@ -189,20 +197,63 @@ export type {
 } from "./registry.js";
 
 export {
+  aesCbcDecrypt,
+  aesCbcEncrypt,
+  aesCtrCrypt,
   base64Decode,
   base64Encode,
   buildUrl,
+  bytesToUtf8,
+  constantTimeEqual,
+  createHtmlHelper,
+  hexDecode,
+  hexEncode,
   hmacSha256Hex,
   parseM3u8,
   parseQueryString,
+  parseSetCookie,
+  pbkdf2Sha256,
+  resolveUrl,
   sha256HexPure,
+  utf8ToBytes,
 } from "./sdk.js";
 export type {
+  HandleHtmlLike,
+  HtmlSelection,
   M3u8MediaTrack,
   M3u8Segment,
   M3u8Variant,
   ParsedM3u8,
 } from "./sdk.js";
+
+export {
+  adaptNuvioStreams,
+  adaptStremioManifest,
+  adaptVegaSettings,
+  adaptVegaStreams,
+  isStremioManifest,
+  stremioMetasToSourceResults,
+  stremioStreamsToSourceResults,
+} from "./compat.js";
+
+export {
+  CRYPTO_ERROR_CODES,
+  CryptoError,
+  HOST_CRYPTO_LIMITS,
+  nativeAesCbcDecryptHex,
+  nativeAesCbcEncryptHex,
+  nativeAesCtrCryptHex,
+  nativeBase64Decode,
+  nativeBase64Encode,
+  nativeConstantTimeEqual,
+  nativeHmacSha256Hex,
+  nativePbkdf2Sha256Hex,
+  nativeSha256Hex,
+} from "./crypto-host.js";
+export type {
+  CryptoErrorCode,
+  PluginCryptoSurface,
+} from "./crypto-host.js";
 
 export type {
   ExecutionTrace,
@@ -210,6 +261,7 @@ export type {
   MediaRequest,
   PluginExecuteOptions,
   PluginSetting,
+  PluginSettingCondition,
   PluginSubProvider,
   StandardCapability,
   ManifestValidationResult,

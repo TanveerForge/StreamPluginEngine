@@ -1,0 +1,100 @@
+{
+  "stremioManifest": [
+    {
+      "name": "valid stremio addon manifest",
+      "baseUrl": "https://addon.example.com/manifest.json",
+      "input": {
+        "id": "org.example.movies",
+        "version": "1.2.3",
+        "name": "Example Addon",
+        "resources": ["stream", "meta"],
+        "types": ["movie"]
+      },
+      "ok": true,
+      "expectedDomain": "addon.example.com"
+    },
+    {
+      "name": "rejects non-http base url",
+      "baseUrl": "javascript:alert(1)",
+      "input": {
+        "id": "org.example.bad",
+        "version": "1.0.0",
+        "name": "Bad",
+        "resources": ["stream"],
+        "types": ["movie"]
+      },
+      "ok": false
+    }
+  ],
+  "stremioStreams": [
+    {
+      "name": "converts stremio streams with proxy headers",
+      "input": {
+        "streams": [
+          {
+            "name": "Addon 1080p",
+            "title": "Sample Movie\nHLS Stream",
+            "url": "https://cdn.example.com/master.m3u8",
+            "behaviorHints": {
+              "proxyHeaders": {
+                "request": { "Referer": "https://cdn.example.com/" }
+              }
+            }
+          }
+        ]
+      },
+      "ok": true,
+      "expectedCount": 1,
+      "firstFormat": "m3u8"
+    },
+    {
+      "name": "drops unsafe javascript urls and errors when empty or accepts valid only",
+      "input": {
+        "streams": [
+          { "title": "Bad", "url": "javascript:alert(1)" },
+          { "title": "Good", "url": "https://cdn.example.com/ok.mp4" }
+        ]
+      },
+      "ok": true,
+      "expectedCount": 1,
+      "firstFormat": "mp4"
+    }
+  ],
+  "vegaStreams": [
+    {
+      "name": "converts vega stream entries",
+      "input": [
+        {
+          "server": "Primary",
+          "link": "https://cdn.example.com/video.m3u8",
+          "type": "m3u8",
+          "quality": "1080p",
+          "headers": { "Origin": "https://cdn.example.com" },
+          "subtitles": [
+            { "url": "https://cdn.example.com/en.vtt", "lang": "en", "label": "English" }
+          ]
+        }
+      ],
+      "ok": true,
+      "expectedCount": 1,
+      "firstFormat": "m3u8"
+    }
+  ],
+  "nuvioStreams": [
+    {
+      "name": "converts nuvio stream entries with codec and bitrate",
+      "input": [
+        {
+          "name": "FastCDN",
+          "title": "FastCDN 4K HEVC",
+          "url": "https://cdn.example.com/4k.mp4",
+          "codec": "hevc",
+          "bitrate": 12000000
+        }
+      ],
+      "ok": true,
+      "expectedCount": 1,
+      "firstQuality": "4K"
+    }
+  ]
+}

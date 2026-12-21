@@ -33,6 +33,18 @@ const { PluginRuntime } = await import(path.join(distSrc, "runtime.js"));
 const { HttpClient } = await import(path.join(distSrc, "http.js"));
 const { parseHtml, selectHtml, extractHtml } = await import(path.join(distSrc, "phase5.js"));
 const { normalizeSourceResults } = await import(path.join(distSrc, "results.js"));
+const {
+  aesCbcDecrypt,
+  aesCbcEncrypt,
+  hexDecode,
+  pbkdf2Sha256,
+  utf8ToBytes,
+} = await import(path.join(distSrc, "sdk.js"));
+const {
+  nativeAesCbcDecryptHex,
+  nativeAesCbcEncryptHex,
+  nativePbkdf2Sha256Hex,
+} = await import(path.join(distSrc, "crypto-host.js"));
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -556,6 +568,27 @@ await bench("host: HttpClient.request (cached GET hit)", async () => {
 client.destroy();
 cachedClient.destroy();
 report("HTTP (local loopback fixture — relative only, machine-dependent)");
+
+// --- Crypto offload comparison (pure-JS vs opt-in OpenSSL host) ------------
+const benchKeyHex = "000102030405060708090a0b0c0d0e0f";
+const benchIvHex = "101112131415161718191a1b1c1d1e1f";
+const benchKey = hexDecode(benchKeyHex);
+const benchIv = hexDecode(benchIvHex);
+const benchPlaintext = "StreamPluginEngine benchmark payload ".repeat(16);
+const benchPlainBytes = utf8ToBytes(benchPlaintext);
+await bench("crypto: pure-JS AES-128-CBC enc+dec (592 B)", () => {
+  const ct = aesCbcEncrypt(benchKey, benchIv, benchPlainBytes);
+  return aesCbcDecrypt(benchKey, benchIv, ct).length;
+}, { iterations: 200, warmup: 20 });
+await bench("crypto: native OpenSSL AES-128-CBC enc+dec (592 B)", () => {
+  const ct = nativeAesCbcEncryptHex(benchKeyHex, benchIvHex, benchPlaintext);
+  return nativeAesCbcDecryptHex(benchKeyHex, benchIvHex, ct).length;
+}, { iterations: 200, warmup: 20 });
+await bench("crypto: pure-JS PBKDF2-SHA-256 (1000 iter)", () =>
+  pbkdf2Sha256("password", "salt", 1000, 32), { iterations: 20, warmup: 3 });
+await bench("crypto: native OpenSSL PBKDF2-SHA-256 (1000 iter)", () =>
+  nativePbkdf2Sha256Hex("password", "salt", 1000, 32), { iterations: 20, warmup: 3 });
+report("Crypto (pure-JS vs opt-in OpenSSL host offload)");
 
 // --- Cleanup ---------------------------------------------------------------
 runtime.shutdown();

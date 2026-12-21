@@ -41,6 +41,80 @@ export const REGISTRY_FEED_FORMAT = "stream-plugin-engine-registry";
 /** Feed schema revision this engine understands. */
 export const REGISTRY_FEED_VERSION = 1;
 
+/** Marker for multi-repository collections (lists several registry feed URLs). */
+export const REGISTRY_COLLECTION_FORMAT = "stream-plugin-engine-collection";
+
+/** Collection schema revision this engine understands. */
+export const REGISTRY_COLLECTION_VERSION = 1;
+
+/** Max repositories allowed in one collection (bounds fan-out). */
+const MAX_COLLECTION_REPOS = 64;
+
+export interface RegistryCollection {
+  format: string;
+  version: number;
+  name?: string;
+  repositories: string[];
+}
+
+export interface CollectionLoadResult {
+  ok: true;
+  collection: RegistryCollection;
+  loadedFeeds: Array<{ url: string; feed: RegistryFeed }>;
+  failedFeeds: Array<{ url: string; error: RegistryError }>;
+  plugins: RegistryPluginEntry[];
+}
+
+export type CollectionValidation =
+  | { ok: true; collection: RegistryCollection }
+  | { ok: false; errors: string[] };
+
+/** Validate a multi-repository collection manifest. */
+export function validateRegistryCollection(input: unknown): CollectionValidation {
+  if (!isPlainObject(input)) {
+    return { ok: false, errors: ["Registry collection: expected a JSON object"] };
+  }
+  const errors: string[] = [];
+  const { format, version, name, repositories } = input;
+  if (format !== REGISTRY_COLLECTION_FORMAT) {
+    errors.push(
+      `Registry collection: 'format' must be '${REGISTRY_COLLECTION_FORMAT}'`,
+    );
+  }
+  if (version !== REGISTRY_COLLECTION_VERSION) {
+    errors.push(
+      `Registry collection: 'version' must be ${REGISTRY_COLLECTION_VERSION}`,
+    );
+  }
+  if (name !== undefined && typeof name !== "string") {
+    errors.push("Registry collection: 'name' must be a string");
+  }
+  if (!Array.isArray(repositories) || repositories.length === 0) {
+    errors.push("Registry collection: 'repositories' must be a non-empty array of URLs");
+  } else {
+    if (repositories.length > MAX_COLLECTION_REPOS) {
+      errors.push(
+        `Registry collection: 'repositories' must list at most ${MAX_COLLECTION_REPOS} entries`,
+      );
+    }
+    repositories.forEach((url, i) => {
+      if (typeof url !== "string" || !isHttpUrl(url)) {
+        errors.push(`Registry collection: 'repositories[${i}]' must be an absolute http(s) URL`);
+      }
+    });
+  }
+  if (errors.length > 0) return { ok: false, errors };
+  return {
+    ok: true,
+    collection: {
+      format: REGISTRY_COLLECTION_FORMAT,
+      version: REGISTRY_COLLECTION_VERSION,
+      ...(typeof name === "string" ? { name } : {}),
+      repositories: [...new Set(repositories as string[])],
+    },
+  };
+}
+
 export const REGISTRY_ERROR_CODES = [
   /** The feed JSON is malformed or fails validation. */
   "REGISTRY_INVALID_FEED",
@@ -964,5 +1038,167 @@ export class PluginRegistry {
       }
     }
     return updates;
+  }
+
+  /**
+   * Load a multi-repository collection (`stream-plugin-engine-collection`),
+   * fetching every listed feed in parallel with per-feed error isolation.
+   * Deduplicates plugins by keeping the highest semver version per ID, and
+   * stores the merged catalog so `install()` / `checkUpdates()` /
+   * `updateAll()` work seamlessly across all repositories.
+   */
+  async loadCollection(
+    collectionUrl: string,
+  ): Promise<CollectionLoadResult | { ok: false; error: RegistryError }> {
+    let text: string;
+    try {
+      text = await this.fetcher(collectionUrl);
+    } catch (error) {
+      return {
+        ok: false,
+        error: {
+          code: "REGISTRY_FETCH_FAILED",
+          message: `Could not fetch collection '${collectionUrl}': ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        },
+      };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: "REGISTRY_INVALID_FEED",
+          message: `Registry collection '${collectionUrl}' is not valid JSON`,
+        },
+      };
+    }
+    const check = validateRegistryCollection(parsed);
+    if (!check.ok) {
+      return {
+        ok: false,
+        error: {
+          code: "REGISTRY_INVALID_FEED",
+          message: check.errors.join("; "),
+        },
+      };
+    }
+
+    const loadedFeeds: Array<{ url: string; feed: RegistryFeed }> = [];
+    const failedFeeds: Array<{ url: string; error: RegistryError }> = [];
+    const bestById = new Map<string, RegistryPluginEntry>();
+
+    await Promise.all(
+      check.collection.repositories.map(async (repoUrl) => {
+        let body: string;
+        try {
+          body = await this.fetcher(repoUrl);
+        } catch (err) {
+          failedFeeds.push({
+            url: repoUrl,
+            error: {
+              code: "REGISTRY_FETCH_FAILED",
+              message: err instanceof Error ? err.message : String(err),
+            },
+          });
+          return;
+        }
+        let repoJson: unknown;
+        try {
+          repoJson = JSON.parse(body);
+        } catch {
+          failedFeeds.push({
+            url: repoUrl,
+            error: {
+              code: "REGISTRY_INVALID_FEED",
+              message: `Feed '${repoUrl}' is not valid JSON`,
+            },
+          });
+          return;
+        }
+        const validated = validateRegistryFeed(repoJson);
+        if (!validated.ok) {
+          failedFeeds.push({
+            url: repoUrl,
+            error: {
+              code: "REGISTRY_INVALID_FEED",
+              message: validated.errors.join("; "),
+            },
+          });
+          return;
+        }
+        loadedFeeds.push({ url: repoUrl, feed: validated.feed });
+        for (const entry of validated.feed.plugins) {
+          const existing = bestById.get(entry.id);
+          if (!existing || compareVersions(entry.version, existing.version) > 0) {
+            bestById.set(entry.id, entry);
+          }
+        }
+      }),
+    );
+
+    const mergedPlugins = [...bestById.values()];
+    if (mergedPlugins.length > 0) {
+      this.feed = {
+        format: REGISTRY_FEED_FORMAT,
+        version: REGISTRY_FEED_VERSION,
+        ...(check.collection.name ? { name: check.collection.name } : {}),
+        plugins: mergedPlugins,
+      };
+      this.feedUrl = collectionUrl;
+    }
+
+    return {
+      ok: true,
+      collection: check.collection,
+      loadedFeeds,
+      failedFeeds,
+      plugins: mergedPlugins,
+    };
+  }
+
+  /**
+   * Rollback-safe batch update for every strictly newer plugin in the
+   * currently loaded feed or collection. Verifies sha256, manifestSha256,
+   * and apiVersion for each update before overwriting.
+   */
+  async updateAll(
+    installed: readonly { id: string; version: string }[],
+    targetDir: string,
+  ): Promise<
+    Array<
+      | { id: string; ok: true; from: string; to: string; installed: InstalledPlugin }
+      | { id: string; ok: false; from: string; to: string; error: RegistryError }
+    >
+  > {
+    const pending = this.checkUpdates(installed);
+    const results: Array<
+      | { id: string; ok: true; from: string; to: string; installed: InstalledPlugin }
+      | { id: string; ok: false; from: string; to: string; error: RegistryError }
+    > = [];
+    for (const upd of pending) {
+      const res = await this.install(upd.id, targetDir, { overwrite: true });
+      if (res.ok) {
+        results.push({
+          id: upd.id,
+          ok: true,
+          from: upd.installedVersion,
+          to: upd.availableVersion,
+          installed: res.installed,
+        });
+      } else {
+        results.push({
+          id: upd.id,
+          ok: false,
+          from: upd.installedVersion,
+          to: upd.availableVersion,
+          error: res.error,
+        });
+      }
+    }
+    return results;
   }
 }

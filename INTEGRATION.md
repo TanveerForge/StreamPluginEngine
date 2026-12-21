@@ -76,7 +76,7 @@ dependencies:
     path: ../StreamPluginEngine  # or git: https://github.com/Skywave22/StreamPluginEngine
 ```
 
-Or keep the Dart port standalone (current) and keep the two repos in sync via this document and the 7 shared language-agnostic JSON conformance suites in `conformance/` (`manifest.json`, `domains.json`, `results.json`, `network.json`, `store.json`, `registry.json`, `sdk.json`), verified here by `tests/conformance.test.ts` and mirrorable in `StormStream/test/engine_test.dart`.
+Or keep the Dart port standalone (current) and keep the two repos in sync via this document and the 9 shared language-agnostic JSON conformance suites in `conformance/` (`manifest.json`, `domains.json`, `results.json`, `network.json`, `store.json`, `registry.json`, `sdk.json`, `compat.json`, `settings.json`), verified here by `tests/conformance.test.ts` and mirrorable in `StormStream/test/engine_test.dart`.
 
 ## License
 

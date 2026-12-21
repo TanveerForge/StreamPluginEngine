@@ -72,6 +72,14 @@
     "./sdk": {
       "types": "./dist/src/sdk.d.ts",
       "import": "./dist/src/sdk.js"
+    },
+    "./compat": {
+      "types": "./dist/src/compat.d.ts",
+      "import": "./dist/src/compat.js"
+    },
+    "./crypto": {
+      "types": "./dist/src/crypto-host.d.ts",
+      "import": "./dist/src/crypto-host.js"
     }
   },
   "files": [

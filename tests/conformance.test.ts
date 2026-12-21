@@ -7,6 +7,12 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 
+import {
+  adaptNuvioStreams,
+  adaptStremioManifest,
+  adaptVegaStreams,
+  stremioStreamsToSourceResults,
+} from "../src/compat.js";
 import { validateManifest } from "../src/manifest.js";
 import {
   classifyAddress,
@@ -16,15 +22,26 @@ import {
 import { compareVersions, validateRegistryFeed } from "../src/registry.js";
 import { normalizeSourceResults } from "../src/results.js";
 import {
+  aesCbcDecrypt,
+  aesCbcEncrypt,
+  aesCtrCrypt,
   base64Decode,
   base64Encode,
   buildUrl,
+  bytesToUtf8,
+  hexDecode,
+  hexEncode,
   hmacSha256Hex,
   parseM3u8,
   parseQueryString,
+  parseSetCookie,
+  pbkdf2Sha256,
+  resolveUrl,
   sha256HexPure,
+  utf8ToBytes,
 } from "../src/sdk.js";
-import { isValidStoreKey, sanitizeStoreValue } from "../src/store.js";
+import { isValidStoreKey, resolveVisibleSettings, sanitizeStoreValue } from "../src/store.js";
+import type { PluginSetting } from "../src/types.js";
 
 test("conformance: manifest.json vectors pass", async () => {
   const vectors = JSON.parse(
@@ -142,6 +159,29 @@ test("conformance: sdk.json vectors pass", async () => {
       variantCount?: number;
       firstUrl: string;
     }>;
+    aesCbc: Array<{
+      name: string;
+      keyHex: string;
+      ivHex: string;
+      plaintext: string;
+      ciphertextHex: string;
+    }>;
+    aesCtr: Array<{
+      name: string;
+      keyHex: string;
+      counterHex: string;
+      plaintext: string;
+      ciphertextHex: string;
+    }>;
+    pbkdf2Sha256: Array<{
+      password: string;
+      salt: string;
+      iterations: number;
+      keyLenBytes: number;
+      hex: string;
+    }>;
+    resolveUrl: Array<{ ref: string; base: string; expected: string }>;
+    parseSetCookie: Array<{ header: string[]; expected: Record<string, string> }>;
   };
   for (const b of data.base64) {
     assert.equal(base64Encode(b.text), b.encoded);
@@ -170,5 +210,125 @@ test("conformance: sdk.json vectors pass", async () => {
       assert.equal(parsed.variants.length, m.variantCount, m.name);
       assert.equal(parsed.variants[0]?.url, m.firstUrl, m.name);
     }
+  }
+  for (const c of data.aesCbc) {
+    const key = hexDecode(c.keyHex);
+    const iv = hexDecode(c.ivHex);
+    const ct = aesCbcEncrypt(key, iv, utf8ToBytes(c.plaintext));
+    assert.equal(hexEncode(ct), c.ciphertextHex, c.name);
+    assert.equal(bytesToUtf8(aesCbcDecrypt(key, iv, ct)), c.plaintext, c.name);
+  }
+  for (const c of data.aesCtr) {
+    const key = hexDecode(c.keyHex);
+    const ctr = hexDecode(c.counterHex);
+    const ct = aesCtrCrypt(key, ctr, utf8ToBytes(c.plaintext));
+    assert.equal(hexEncode(ct), c.ciphertextHex, c.name);
+    assert.equal(bytesToUtf8(aesCtrCrypt(key, ctr, ct)), c.plaintext, c.name);
+  }
+  for (const p of data.pbkdf2Sha256) {
+    assert.equal(pbkdf2Sha256(p.password, p.salt, p.iterations, p.keyLenBytes), p.hex);
+  }
+  for (const r of data.resolveUrl) {
+    assert.equal(resolveUrl(r.ref, r.base), r.expected);
+  }
+  for (const ck of data.parseSetCookie) {
+    assert.deepEqual(parseSetCookie(ck.header), ck.expected);
+  }
+});
+
+test("conformance: compat.json vectors pass", async () => {
+  const data = JSON.parse(await readFile("conformance/compat.json", "utf8")) as {
+    stremioManifest: Array<{
+      name: string;
+      baseUrl: string;
+      input: unknown;
+      ok: boolean;
+      expectedDomain?: string;
+    }>;
+    stremioStreams: Array<{
+      name: string;
+      input: unknown;
+      ok: boolean;
+      expectedCount?: number;
+      firstFormat?: string;
+    }>;
+    vegaStreams: Array<{
+      name: string;
+      input: unknown;
+      ok: boolean;
+      expectedCount?: number;
+      firstFormat?: string;
+    }>;
+    nuvioStreams: Array<{
+      name: string;
+      input: unknown;
+      ok: boolean;
+      expectedCount?: number;
+      firstQuality?: string;
+    }>;
+  };
+  for (const m of data.stremioManifest) {
+    const res = adaptStremioManifest(m.input, m.baseUrl);
+    assert.equal(res.ok, m.ok, m.name);
+    if (res.ok && m.expectedDomain) {
+      assert.deepEqual(res.manifest.domains, [m.expectedDomain], m.name);
+    }
+  }
+  for (const s of data.stremioStreams) {
+    const res = stremioStreamsToSourceResults(s.input);
+    assert.equal(res.ok, s.ok, s.name);
+    if (res.ok && s.expectedCount !== undefined) {
+      assert.equal(res.results.length, s.expectedCount, s.name);
+    }
+    if (res.ok && s.firstFormat) {
+      assert.equal(res.results[0]?.format, s.firstFormat, s.name);
+    }
+  }
+  for (const v of data.vegaStreams) {
+    const res = adaptVegaStreams(v.input);
+    assert.equal(res.ok, v.ok, v.name);
+    if (res.ok && v.expectedCount !== undefined) {
+      assert.equal(res.results.length, v.expectedCount, v.name);
+    }
+    if (res.ok && v.firstFormat) {
+      assert.equal(res.results[0]?.format, v.firstFormat, v.name);
+    }
+  }
+  for (const n of data.nuvioStreams) {
+    const res = adaptNuvioStreams(n.input);
+    assert.equal(res.ok, n.ok, n.name);
+    if (res.ok && n.expectedCount !== undefined) {
+      assert.equal(res.results.length, n.expectedCount, n.name);
+    }
+    if (res.ok && n.firstQuality) {
+      assert.equal(res.results[0]?.quality, n.firstQuality, n.name);
+    }
+  }
+});
+
+test("conformance: settings.json vectors pass", async () => {
+  const data = JSON.parse(await readFile("conformance/settings.json", "utf8")) as {
+    manifests: Array<{ name: string; settings: unknown[]; ok: boolean }>;
+    visibility: Array<{
+      name: string;
+      settings: PluginSetting[];
+      values: Record<string, unknown>;
+      expectedKeys: string[];
+    }>;
+  };
+  for (const m of data.manifests) {
+    const res = validateManifest({
+      id: "conformance.settings",
+      name: "Settings Test",
+      version: "1.0.0",
+      entry: "plugin.js",
+      apiVersion: 2,
+      settings: m.settings,
+    });
+    assert.equal(res.ok, m.ok, m.name);
+  }
+  for (const v of data.visibility) {
+    const visible = resolveVisibleSettings(v.settings, v.values).map((s) => s.key);
+    assert.deepEqual(visible, v.expectedKeys, v.name);
   }
 });

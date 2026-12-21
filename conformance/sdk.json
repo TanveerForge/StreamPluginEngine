@@ -43,5 +43,57 @@
       "variantCount": 1,
       "firstUrl": "https://cdn.example/vod/1080/index.m3u8"
     }
+  ],
+  "aesCbc": [
+    {
+      "name": "AES-128-CBC UTF-8 PKCS7 vector",
+      "keyHex": "000102030405060708090a0b0c0d0e0f",
+      "ivHex": "101112131415161718191a1b1c1d1e1f",
+      "plaintext": "Hello StreamPluginEngine! 🌍",
+      "ciphertextHex": "e81b42c72608b75d29a250dff416d6e0f26dcc8c85e5bac7aa595de535c04baa"
+    },
+    {
+      "name": "AES-256-CBC UTF-8 PKCS7 vector",
+      "keyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "ivHex": "101112131415161718191a1b1c1d1e1f",
+      "plaintext": "Hello StreamPluginEngine! 🌍",
+      "ciphertextHex": "16dbdc1b2215e0c59bf99cf436fca50fbcfe52850119e067a4c3317bb7ce454a"
+    }
+  ],
+  "aesCtr": [
+    {
+      "name": "AES-128-CTR UTF-8 vector",
+      "keyHex": "000102030405060708090a0b0c0d0e0f",
+      "counterHex": "101112131415161718191a1b1c1d1e1f",
+      "plaintext": "Hello StreamPluginEngine! 🌍",
+      "ciphertextHex": "4f9b83188ef5501ae26b8f7cdef8e7f4fbac806abf65ec6767598dfd0774"
+    }
+  ],
+  "pbkdf2Sha256": [
+    {
+      "password": "password",
+      "salt": "salt",
+      "iterations": 1000,
+      "keyLenBytes": 32,
+      "hex": "632c2812e46d4604102ba7618e9d6d7d2f8128f6266b4a03264d2a0460b7dcb3"
+    }
+  ],
+  "resolveUrl": [
+    {
+      "ref": "../video/master.m3u8",
+      "base": "https://cdn.example/vod/1080/index.m3u8",
+      "expected": "https://cdn.example/vod/video/master.m3u8"
+    },
+    {
+      "ref": "//alt.example/stream.mp4",
+      "base": "https://cdn.example/watch",
+      "expected": "https://alt.example/stream.mp4"
+    }
+  ],
+  "parseSetCookie": [
+    {
+      "header": ["sid=abc123; Path=/; HttpOnly", "theme=dark; SameSite=Lax"],
+      "expected": { "sid": "abc123", "theme": "dark" }
+    }
   ]
 }

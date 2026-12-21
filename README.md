@@ -8,7 +8,7 @@ Lightweight, cross-platform plugin engine for a future media/streaming applicati
 final validation and developer-only tooling (security regression, CLI
 end-to-end, and lifecycle/concurrency tests plus a benchmark harness); it
 adds no runtime capability. `ENGINE_PHASE` therefore stays **6**;
-`ENGINE_VERSION` is **0.5.0** and `ENGINE_API_VERSION` is **2**. **354/354
+`ENGINE_VERSION` is **0.5.0** and `ENGINE_API_VERSION` is **2**. **364/364
 tests pass** across unit, security, HTTP, conformance, CLI, and sandbox
 suites. See `benchmarks/v0.5.0.txt` for measured performance and the
 roadmap in `ARCHITECTURE.md`.
@@ -16,34 +16,49 @@ roadmap in `ARCHITECTURE.md`.
 **Highlights on `perf/faster-engine` (on top of v0.5.0):**
 
 - **Zero-copy v2 DOM handles + compiled selector LRU cache** plus batch
-  helpers (`selectOne`, `extractMany(handles, fields?)`, `text`, `attr`).
-  Measured in `benchmarks/v0.5.0.txt`: `extractMany` with field
-  projection runs **0.41 ms** for 20 cards (**2.2× faster** than v2
-  single-extract `0.91 ms`, **10.9× faster** than v1 `4.45 ms`).
+  helpers (`selectOne`, `extractMany(handles, fields?)`, `text`, `attr`)
+  and Cheerio-like `createHtmlHelper` (`$`). Measured in
+  `benchmarks/v0.5.0.txt`: `extractMany` with field projection runs
+  **0.40 ms** for 20 cards (**2.2× faster** than v2 single-extract
+  `0.89 ms`, **10.5× faster** than v1 `4.17 ms`).
 - **Direct guest value transfers** (no `evalCode` on hot paths), frozen
   cached `context.json`, zero double-parse for `http.getJson()`, and a
-  per-call in-guest `context.store` read cache (**100 reads in 0.13 ms**).
+  per-call in-guest `context.store` read cache (**100 reads in 0.11 ms**).
 - **IP-pinned keep-alive `HttpClient`** with bounded `DnsCache`,
   gzip/deflate/br decompression capped on decoded bytes, cross-origin
   redirect header stripping, `POST`→`GET` redirect body-header stripping,
   and opt-in scoped GET cache + singleflight (skipping `Set-Cookie` and
-  `Vary: *`). Loopback host requests run **0.37 ms**; cached GET hits
-  run **0.0045 ms (221k ops/s)**.
+  `Vary: *`). Loopback host requests run **0.31 ms**; cached GET hits
+  run **0.0023 ms (433k ops/s)**.
 - **Progressive `collectSourcesStream()` + `softTimeoutMs`**, in-flight
   `AbortSignal` cancellation, `rankSources()` weighted scoring,
   `PluginReliabilityTracker`, `MirrorHealthTracker`, opt-in
   `probeTopSources()`, and `PluginPool` (lazy load + idle-LRU eviction,
-  **0.058 ms** warm hit).
-- **Rich playback metadata** (`isDownload`, `bitrate`, `codec`, `hdr`,
+  **0.056 ms** warm hit).
+- **Pure-JS crypto & opt-in native OpenSSL offload** (`stream-plugin-engine/sdk`
+  and `stream-plugin-engine/crypto`): AES-128/192/256-CBC/CTR,
+  PBKDF2-SHA-256, SHA-256, HMAC-SHA-256, hex/UTF-8, `constantTimeEqual`,
+  RFC 3986 `resolveUrl`, `parseSetCookie`, `parseM3u8`. Opt-in
+  `enableNativeCrypto: true` (default `false`) runs **63× faster** on
+  AES-128-CBC (0.019 ms vs 1.21 ms) and **100× faster** on PBKDF2-SHA-256
+  (0.23 ms vs 22.9 ms).
+- **Zero-I/O compat adapters** (`stream-plugin-engine/compat`): Stremio
+  manifest/stream/meta, Vega stream/settings, and Nuvio stream adapters
+  feeding `validateManifest()` and `normalizeSourceResults()`.
+- **Ranged & conditional settings** (`group`, `placeholder`, `min`, `max`,
+  `step`, `visibleWhen` with cycle detection, runtime bounds enforcement,
+  and `resolveVisibleSettings()`), **multi-repo collections**
+  (`validateRegistryCollection`, `loadCollection`, `updateAll`),
+  rich playback metadata (`isDownload`, `bitrate`, `codec`, `hdr`,
   `audioLanguages`, `sizeBytes`, `skipTimings`), `providers[]` multi-feed
   manifests, `MediaRequest` input type, `manifestSha256` + multi-file
   verified registry bundles + `fetchMirrorDelta()` + `PluginRegistry.destroy()`.
-- **Pure-JS SDK (`stream-plugin-engine/sdk`)** (`parseM3u8` at **0.016 ms**,
-  UTF-8 Base64, SHA-256 at **0.011 ms**, HMAC-SHA-256, query/URL helpers),
-  **7 `conformance/*.json` suites** (`manifest`, `domains`, `results`,
-  `network`, `store`, `registry`, `sdk`), and upgraded **`spe` CLI**
-  (`init`, `bundle`, `test --trace`, `pack --files`, `dev --files`,
-  `run --trace`, `validate`, `list`, `--help`, `--version`).
+- **9 `conformance/*.json` suites** (`manifest`, `domains`, `results`,
+  `network`, `store`, `registry`, `sdk`, `compat`, `settings`) and
+  upgraded **`spe` CLI** (`init --template single|multi`, `bundle`,
+  `test --trace`, `pack --files | --auto-files`, `repo build`,
+  `dev --files`, `run --trace`, `validate`, `list`, `--help`,
+  `--version`).
 
 **v0.4.0 adds what the other plugin systems have — implemented from
 scratch, and faster.** Three ecosystems were studied for this release
@@ -211,7 +226,7 @@ Requires Node.js >= 20.19 (the HTML parsing stack declares `>=20.19`).
 ```bash
 npm install
 npm run build
-npm test                                     # 354 tests, offline, deterministic
+npm test                                     # 364 tests, offline, deterministic
 npm run typecheck                            # tsc --noEmit (strict)
 npm run lint                                 # ESLint (type-aware)
 npm run plugins:list
@@ -240,7 +255,7 @@ const { results, outcomes, stats } = await coordinator.collectSources(loaded, [q
 
 ```text
 src/            Engine source (production runtime — Phases 1-6 + SDK + `spe` CLI)
-conformance/    Cross-language JSON conformance vectors (manifest, domains, results, network, store, registry, sdk)
+conformance/    Cross-language JSON conformance vectors (manifest, domains, results, network, store, registry, sdk, compat, settings)
 benchmarks/     Checked-in benchmark snapshots (`v0.3.0.txt`, `v0.4.0.txt`, `v0.5.0.txt`)
 tests/          Tests (correctness + conformance suite, run by `npm test`)
 tools/          Developer-only tooling (benchmark harness — Phase 7, test runner)
@@ -701,7 +716,7 @@ own code.
 | Rich playback metadata & ranking | basic | basic | basic | ✅ `isDownload`, `bitrate`, `codec`, `hdr`, `audioLanguages`, `sizeBytes`, `skipTimings`, `rankSources()` |
 | Streaming fan-out & health tracking | — | — | — | ✅ `collectSourcesStream()`, `softTimeoutMs`, `PluginReliabilityTracker`, `MirrorHealthTracker`, `probeTopSources()` |
 | Lazy plugin pool | — | — | — | ✅ `PluginPool` (LRU idle eviction, **0.058 ms** warm hit) |
-| Pure-JS SDK + conformance + CLI | partial | partial | partial | ✅ `stream-plugin-engine/sdk`, 7 `conformance/*.json` suites, `spe` CLI (`init`/`pack`/`test`/`dev`/`bundle`) |
+| Pure-JS SDK + crypto offload + compat + conformance + CLI | partial | partial | partial | ✅ `sdk`, opt-in OpenSSL `crypto`, `compat` (Stremio/Vega/Nuvio), 9 `conformance/*.json` suites, `spe` CLI (`init --template multi`/`pack --auto-files`/`repo build`/`test`/`dev`/`bundle`) |
 | Cancellation | — | — | ✅ `signal` in scrapers | ✅ `AbortSignal` per call + per fan-out (in-flight HTTP cancel) |
 
 Where this engine is deliberately *outside* these systems' scope: it does
@@ -979,7 +994,7 @@ v0.2.0 adds the enforcement layer:
 Run:
 
 ```bash
-npm test        # correctness suite (354 tests, offline, deterministic)
+npm test        # correctness suite (364 tests, offline, deterministic)
 npm run typecheck
 npm run lint
 npm run bench   # developer-only benchmarks — NOT part of the test suite
