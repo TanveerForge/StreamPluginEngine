@@ -37,7 +37,9 @@ const {
   aesCbcDecrypt,
   aesCbcEncrypt,
   hexDecode,
+  parseMpd,
   pbkdf2Sha256,
+  srtToVtt,
   utf8ToBytes,
 } = await import(path.join(distSrc, "sdk.js"));
 const {
@@ -589,6 +591,13 @@ await bench("crypto: pure-JS PBKDF2-SHA-256 (1000 iter)", () =>
 await bench("crypto: native OpenSSL PBKDF2-SHA-256 (1000 iter)", () =>
   nativePbkdf2Sha256Hex("password", "salt", 1000, 32), { iterations: 20, warmup: 3 });
 report("Crypto (pure-JS vs opt-in OpenSSL host offload)");
+
+// --- Media manifest & subtitle helpers -------------------------------------
+const benchMpd = `<MPD type="static" mediaPresentationDuration="PT1H"><BaseURL>https://cdn.example/vod/</BaseURL><Period><AdaptationSet contentType="video" mimeType="video/mp4"><Representation id="v1" bandwidth="5000000" width="1920" height="1080" codecs="avc1.640028"/><Representation id="v2" bandwidth="2500000" width="1280" height="720" codecs="avc1.4d401f"/></AdaptationSet><AdaptationSet contentType="audio" lang="en" mimeType="audio/mp4"><Representation id="a1" bandwidth="128000"/></AdaptationSet></Period></MPD>`;
+const benchSrt = Array.from({ length: 50 }, (_, i) => `${i + 1}\n00:00:${String(i).padStart(2, "0")},000 --> 00:00:${String(i).padStart(2, "0")},900\nLine ${i + 1}`).join("\n\n");
+await bench("sdk: parseMpd (DASH manifest)", () => parseMpd(benchMpd).video.length, { iterations: 1000, warmup: 50 });
+await bench("sdk: srtToVtt (50 cues)", () => srtToVtt(benchSrt).length, { iterations: 500, warmup: 30 });
+report("Media SDK (DASH MPD + WebVTT conversion)");
 
 // --- Cleanup ---------------------------------------------------------------
 runtime.shutdown();

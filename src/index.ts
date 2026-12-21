@@ -210,11 +210,14 @@ export {
   hexEncode,
   hmacSha256Hex,
   parseM3u8,
+  parseMpd,
   parseQueryString,
   parseSetCookie,
+  parseSubtitles,
   pbkdf2Sha256,
   resolveUrl,
   sha256HexPure,
+  srtToVtt,
   utf8ToBytes,
 } from "./sdk.js";
 export type {
@@ -223,8 +226,14 @@ export type {
   M3u8MediaTrack,
   M3u8Segment,
   M3u8Variant,
+  MpdRepresentation,
   ParsedM3u8,
+  ParsedMpd,
+  SubtitleCue,
 } from "./sdk.js";
+
+export { FileStoreBackend } from "./store-file.js";
+export type { FileStoreBackendOptions } from "./store-file.js";
 
 export {
   adaptNuvioStreams,

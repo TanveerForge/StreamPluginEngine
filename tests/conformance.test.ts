@@ -33,11 +33,14 @@ import {
   hexEncode,
   hmacSha256Hex,
   parseM3u8,
+  parseMpd,
   parseQueryString,
   parseSetCookie,
+  parseSubtitles,
   pbkdf2Sha256,
   resolveUrl,
   sha256HexPure,
+  srtToVtt,
   utf8ToBytes,
 } from "../src/sdk.js";
 import { isValidStoreKey, resolveVisibleSettings, sanitizeStoreValue } from "../src/store.js";
@@ -182,6 +185,25 @@ test("conformance: sdk.json vectors pass", async () => {
     }>;
     resolveUrl: Array<{ ref: string; base: string; expected: string }>;
     parseSetCookie: Array<{ header: string[]; expected: Record<string, string> }>;
+    mpd: Array<{
+      name: string;
+      baseUrl: string;
+      xml: string;
+      isLive: boolean;
+      durationSeconds: number;
+      videoCount: number;
+      audioCount: number;
+      subtitleCount: number;
+      firstSubtitleUrl: string;
+    }>;
+    subtitles: Array<{
+      name: string;
+      srt: string;
+      cueCount: number;
+      firstStartMs: number;
+      firstEndMs: number;
+      vttContains: string;
+    }>;
   };
   for (const b of data.base64) {
     assert.equal(base64Encode(b.text), b.encoded);
@@ -233,6 +255,24 @@ test("conformance: sdk.json vectors pass", async () => {
   }
   for (const ck of data.parseSetCookie) {
     assert.deepEqual(parseSetCookie(ck.header), ck.expected);
+  }
+  for (const m of data.mpd) {
+    const parsed = parseMpd(m.xml, m.baseUrl);
+    assert.equal(parsed.isLive, m.isLive, m.name);
+    assert.equal(parsed.durationSeconds, m.durationSeconds, m.name);
+    assert.equal(parsed.video.length, m.videoCount, m.name);
+    assert.equal(parsed.audio.length, m.audioCount, m.name);
+    assert.equal(parsed.subtitles.length, m.subtitleCount, m.name);
+    assert.equal(parsed.subtitles[0]?.baseUrl, m.firstSubtitleUrl, m.name);
+  }
+  for (const sub of data.subtitles) {
+    const cues = parseSubtitles(sub.srt);
+    assert.equal(cues.length, sub.cueCount, sub.name);
+    assert.equal(cues[0]?.startMs, sub.firstStartMs, sub.name);
+    assert.equal(cues[0]?.endMs, sub.firstEndMs, sub.name);
+    const vtt = srtToVtt(sub.srt);
+    assert.ok(vtt.startsWith("WEBVTT"), sub.name);
+    assert.ok(vtt.includes(sub.vttContains), sub.name);
   }
 });
 

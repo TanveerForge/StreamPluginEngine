@@ -80,6 +80,10 @@
     "./crypto": {
       "types": "./dist/src/crypto-host.d.ts",
       "import": "./dist/src/crypto-host.js"
+    },
+    "./store-file": {
+      "types": "./dist/src/store-file.d.ts",
+      "import": "./dist/src/store-file.js"
     }
   },
   "files": [

@@ -95,5 +95,28 @@
       "header": ["sid=abc123; Path=/; HttpOnly", "theme=dark; SameSite=Lax"],
       "expected": { "sid": "abc123", "theme": "dark" }
     }
+  ],
+  "mpd": [
+    {
+      "name": "static DASH MPD with video, audio, and subtitle adaptation sets",
+      "baseUrl": "https://cdn.example/vod/manifest.mpd",
+      "xml": "<MPD type=\"static\" mediaPresentationDuration=\"PT1H2M3.5S\" minBufferTime=\"PT2S\"><BaseURL>tracks/</BaseURL><Period><AdaptationSet contentType=\"video\" mimeType=\"video/mp4\"><Representation id=\"v1\" bandwidth=\"5000000\" width=\"1920\" height=\"1080\" codecs=\"avc1.640028\"/></AdaptationSet><AdaptationSet contentType=\"audio\" mimeType=\"audio/mp4\" lang=\"en\"><Representation id=\"a1\" bandwidth=\"128000\" codecs=\"mp4a.40.2\"/></AdaptationSet><AdaptationSet contentType=\"text\" mimeType=\"text/vtt\" lang=\"en\"><Representation id=\"s1\"><BaseURL>en.vtt</BaseURL></Representation></AdaptationSet></Period></MPD>",
+      "isLive": false,
+      "durationSeconds": 3723.5,
+      "videoCount": 1,
+      "audioCount": 1,
+      "subtitleCount": 1,
+      "firstSubtitleUrl": "https://cdn.example/vod/tracks/en.vtt"
+    }
+  ],
+  "subtitles": [
+    {
+      "name": "SRT to WebVTT conversion",
+      "srt": "1\n00:00:01,250 --> 00:00:04,500\nHello world!\n\n2\n01:02:03,005 --> 01:02:05,100\nSecond line\ncontinued",
+      "cueCount": 2,
+      "firstStartMs": 1250,
+      "firstEndMs": 4500,
+      "vttContains": "01:02:03.005 --> 01:02:05.100"
+    }
   ]
 }

@@ -999,3 +999,212 @@ export function createHtmlHelper(
 
   return (selector: string): HtmlSelection => wrap(api.select(doc, selector));
 }
+
+// ---------------------------------------------------------------------------
+// Pure-JS DASH (.mpd) manifest parser & SRT/WebVTT subtitle helpers
+// ---------------------------------------------------------------------------
+
+export interface MpdRepresentation {
+  id?: string;
+  bandwidth?: number;
+  width?: number;
+  height?: number;
+  codecs?: string;
+  mimeType?: string;
+  language?: string;
+  baseUrl?: string;
+  frameRate?: string;
+}
+
+export interface ParsedMpd {
+  kind: "mpd";
+  isLive: boolean;
+  durationSeconds?: number;
+  minBufferTimeSeconds?: number;
+  baseUrl?: string;
+  video: MpdRepresentation[];
+  audio: MpdRepresentation[];
+  subtitles: MpdRepresentation[];
+}
+
+export interface SubtitleCue {
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
+function xmlAttrs(tagBody: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const re = /([A-Za-z_][\w:.-]*)\s*=\s*"([^"]*)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(tagBody)) !== null) {
+    out[m[1]!] = m[2]!
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"');
+  }
+  return out;
+}
+
+function parseIsoDurationSeconds(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$/i.exec(raw.trim());
+  if (!m) return undefined;
+  const days = m[1] ? Number(m[1]) : 0;
+  const hours = m[2] ? Number(m[2]) : 0;
+  const mins = m[3] ? Number(m[3]) : 0;
+  const secs = m[4] ? Number(m[4]) : 0;
+  const total = days * 86_400 + hours * 3_600 + mins * 60 + secs;
+  return Number.isFinite(total) ? total : undefined;
+}
+
+function extractFirstBaseUrl(xml: string, fallback?: string): string | undefined {
+  const m = /<BaseURL[^>]*>([^<]+)<\/BaseURL>/i.exec(xml);
+  if (!m) return fallback;
+  const raw = m[1]!.trim();
+  if (!raw) return fallback;
+  return fallback ? resolveRelativeUrl(raw, fallback) : raw;
+}
+
+/**
+ * Parse a DASH `.mpd` XML manifest into structured video/audio/subtitle
+ * representations. Pure JS, zero deps, data-only (never fetches URLs).
+ */
+export function parseMpd(xml: string, baseUrl?: string): ParsedMpd {
+  const mpdOpen = /<MPD\b([^>]*)>/i.exec(xml);
+  const rootAttrs = mpdOpen ? xmlAttrs(mpdOpen[1]!) : {};
+  const isLive = (rootAttrs.type ?? "").toLowerCase() === "dynamic";
+  const durationSeconds = parseIsoDurationSeconds(rootAttrs.mediaPresentationDuration);
+  const minBufferTimeSeconds = parseIsoDurationSeconds(rootAttrs.minBufferTime);
+
+  // Use the top-level BaseURL only if it appears before the first Period.
+  const firstPeriodIdx = xml.search(/<Period\b/i);
+  const headerSlice = firstPeriodIdx === -1 ? xml : xml.slice(0, firstPeriodIdx);
+  const rootBase = extractFirstBaseUrl(headerSlice, baseUrl);
+
+  const video: MpdRepresentation[] = [];
+  const audio: MpdRepresentation[] = [];
+  const subtitles: MpdRepresentation[] = [];
+
+  const adaptRe = /<AdaptationSet\b([^>]*)>([\s\S]*?)<\/AdaptationSet>/gi;
+  let adaptMatch: RegExpExecArray | null;
+  while ((adaptMatch = adaptRe.exec(xml)) !== null) {
+    const aAttrs = xmlAttrs(adaptMatch[1]!);
+    const body = adaptMatch[2]!;
+    const firstRepIdx = body.search(/<Representation\b/i);
+    const adaptHeader = firstRepIdx === -1 ? body : body.slice(0, firstRepIdx);
+    const aBase = extractFirstBaseUrl(adaptHeader, rootBase);
+    const contentType = (aAttrs.contentType ?? "").toLowerCase();
+    const adaptMime = aAttrs.mimeType ?? "";
+    const adaptLang = aAttrs.lang;
+
+    const repRe = /<Representation\b([^>]*?)(?:\/>|>([\s\S]*?)<\/Representation>)/gi;
+    let repMatch: RegExpExecArray | null;
+    while ((repMatch = repRe.exec(body)) !== null) {
+      const rAttrs = xmlAttrs(repMatch[1]!);
+      const rBody = repMatch[2] ?? "";
+      const mimeType = rAttrs.mimeType ?? (adaptMime || undefined);
+      const bw = rAttrs.bandwidth !== undefined ? Number(rAttrs.bandwidth) : undefined;
+      const w = rAttrs.width !== undefined ? Number(rAttrs.width) : undefined;
+      const h = rAttrs.height !== undefined ? Number(rAttrs.height) : undefined;
+      const rep: MpdRepresentation = {};
+      if (rAttrs.id) rep.id = rAttrs.id;
+      if (bw !== undefined && Number.isFinite(bw)) rep.bandwidth = bw;
+      if (w !== undefined && Number.isFinite(w)) rep.width = w;
+      if (h !== undefined && Number.isFinite(h)) rep.height = h;
+      if (rAttrs.codecs ?? aAttrs.codecs) rep.codecs = rAttrs.codecs ?? aAttrs.codecs;
+      if (mimeType) rep.mimeType = mimeType;
+      if (rAttrs.lang ?? adaptLang) rep.language = rAttrs.lang ?? adaptLang;
+      if (rAttrs.frameRate ?? aAttrs.frameRate) {
+        rep.frameRate = rAttrs.frameRate ?? aAttrs.frameRate;
+      }
+      const repBase = extractFirstBaseUrl(rBody, aBase);
+      if (repBase) rep.baseUrl = repBase;
+
+      const mimeLower = (mimeType ?? "").toLowerCase();
+      if (contentType === "audio" || mimeLower.startsWith("audio/")) {
+        audio.push(rep);
+      } else if (
+        contentType === "text" ||
+        mimeLower.startsWith("text/") ||
+        mimeLower.includes("ttml") ||
+        mimeLower.includes("vtt")
+      ) {
+        subtitles.push(rep);
+      } else {
+        video.push(rep);
+      }
+    }
+  }
+
+  return {
+    kind: "mpd",
+    isLive,
+    ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+    ...(minBufferTimeSeconds !== undefined ? { minBufferTimeSeconds } : {}),
+    ...(rootBase !== undefined ? { baseUrl: rootBase } : {}),
+    video,
+    audio,
+    subtitles,
+  };
+}
+
+function parseTimestampMs(raw: string): number | null {
+  const m = /^(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})$/.exec(raw.trim());
+  if (!m) return null;
+  const hours = m[1] ? Number(m[1]) : 0;
+  const mins = Number(m[2]!);
+  const secs = Number(m[3]!);
+  const fracRaw = m[4]!;
+  const ms = Number(fracRaw.padEnd(3, "0"));
+  if (!Number.isFinite(hours + mins + secs + ms)) return null;
+  return ((hours * 60 + mins) * 60 + secs) * 1000 + ms;
+}
+
+function formatVttTimestamp(ms: number): string {
+  const clamped = Math.max(0, Math.round(ms));
+  const h = Math.floor(clamped / 3_600_000);
+  const m = Math.floor((clamped % 3_600_000) / 60_000);
+  const s = Math.floor((clamped % 60_000) / 1_000);
+  const milli = clamped % 1_000;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(milli).padStart(3, "0")}`;
+}
+
+/**
+ * Parse SRT or WebVTT subtitle text into normalized `{ startMs, endMs, text }` cues.
+ */
+export function parseSubtitles(input: string): SubtitleCue[] {
+  const cleaned = input.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const blocks = cleaned.split(/\n{2,}/);
+  const cues: SubtitleCue[] = [];
+  for (const block of blocks) {
+    const lines = block.split("\n").filter((l) => l.length > 0);
+    if (lines.length === 0) continue;
+    if (lines[0]!.startsWith("WEBVTT") || lines[0]!.startsWith("NOTE")) continue;
+    let timeIdx = 0;
+    if (!lines[0]!.includes("-->") && lines[1]?.includes("-->")) {
+      timeIdx = 1;
+    }
+    const timeLine = lines[timeIdx];
+    if (!timeLine || !timeLine.includes("-->")) continue;
+    const [rawStart, rawEndPart] = timeLine.split("-->");
+    const rawEnd = rawEndPart?.trim().split(/\s+/)[0];
+    if (!rawStart || !rawEnd) continue;
+    const startMs = parseTimestampMs(rawStart);
+    const endMs = parseTimestampMs(rawEnd);
+    if (startMs === null || endMs === null || endMs < startMs) continue;
+    const text = lines.slice(timeIdx + 1).join("\n").trim();
+    cues.push({ startMs, endMs, text });
+  }
+  return cues;
+}
+
+/** Convert SRT (or normalize WebVTT) subtitle text into a valid WebVTT string. */
+export function srtToVtt(srt: string): string {
+  const cues = parseSubtitles(srt);
+  const body = cues
+    .map((c) => `${formatVttTimestamp(c.startMs)} --> ${formatVttTimestamp(c.endMs)}\n${c.text}`)
+    .join("\n\n");
+  return body.length > 0 ? `WEBVTT\n\n${body}\n` : "WEBVTT\n";
+}

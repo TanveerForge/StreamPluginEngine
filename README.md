@@ -57,8 +57,8 @@ roadmap in `ARCHITECTURE.md`.
   `network`, `store`, `registry`, `sdk`, `compat`, `settings`) and
   upgraded **`spe` CLI** (`init --template single|multi`, `bundle`,
   `test --trace`, `pack --files | --auto-files`, `repo build`,
-  `dev --files`, `run --trace`, `validate`, `list`, `--help`,
-  `--version`).
+  `collection build`, `verify`, `dev --files`, `run --store-dir --trace`,
+  `validate`, `list`, `--help`, `--version`).
 
 **v0.4.0 adds what the other plugin systems have — implemented from
 scratch, and faster.** Three ecosystems were studied for this release

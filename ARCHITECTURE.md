@@ -625,7 +625,10 @@ No new runtime phase (`ENGINE_PHASE` stays 6, `ENGINE_API_VERSION` stays 2):
   zero-I/O Stremio/Vega/Nuvio adapters (`src/compat.ts`), ranged/conditional
   settings (`resolveVisibleSettings`/`checkSettingBounds`), multi-repo
   collections (`loadCollection`/`updateAll`), Cheerio-like `createHtmlHelper`,
-  and `spe` (`init --template multi`, `pack --auto-files`, `repo build`),
+  and `spe` (`init --template multi`, `pack --auto-files`, `repo build`,
+  `collection build`, `verify`, `run --store-dir`), plus pure-JS DASH
+  `parseMpd`, `parseSubtitles`/`srtToVtt`, and atomic `FileStoreBackend`
+  (`src/store-file.ts`),
   and the `spe` CLI (`list`, `run --trace`, `validate`, `init`,
   `pack --files`, `test --trace`, `dev --files`, `bundle`, `--help`,
   `--version`).

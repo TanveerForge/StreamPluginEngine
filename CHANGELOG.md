@@ -36,10 +36,21 @@ engine reports the contract revision it implements as `ENGINE_API_VERSION`.
   `bytesToUtf8`, `hexEncode`, `hexDecode`, `constantTimeEqual`,
   `aesCbcEncrypt`, `aesCbcDecrypt`, `aesCtrCrypt`, `pbkdf2Sha256`,
   `parseQueryString`, `buildUrl`, RFC 3986 `resolveUrl`, `parseSetCookie`,
-  `parseM3u8`, `createHtmlHelper`) and 9 cross-language JSON suites under
+  `parseM3u8`, DASH `parseMpd`, `parseSubtitles`, `srtToVtt`,
+  `createHtmlHelper`) and 9 cross-language JSON suites under
   `conformance/` (`manifest`, `domains`, `results`, `network`, `store`,
   `registry`, `sdk`, `compat`, `settings`) verified by
   `tests/conformance.test.ts`.
+- **Atomic file store (`stream-plugin-engine/store-file`):**
+  `FileStoreBackend` provides crash-safe temp+rename JSON persistence
+  for Node/desktop/CLI hosts with strict `pluginId` filename validation,
+  bounded reads, and corrupt-file recovery (`src/store.ts` stays pure JS
+  with zero `node:*` imports).
+- **Hardened release workflow (`.github/workflows/release.yml`):** runs
+  `typecheck`, `lint`, `test`, verifies all 15 subpath exports and
+  `spe --version`, ships `conformance/`, `INTEGRATION.md`, and
+  `SECURITY.md` in `dist.tgz`, writes `dist.tgz.sha256`, and bumps
+  `softprops/action-gh-release@v2`.
 - **Opt-in OpenSSL host crypto (`stream-plugin-engine/crypto`):**
   `enableNativeCrypto?: boolean` on `PluginRuntimeOptions` (default
   `false` so the default sandbox surface is unchanged) exposing
@@ -62,11 +73,11 @@ engine reports the contract revision it implements as `ENGINE_API_VERSION`.
   parallel error-isolated `loadCollection()`, and rollback-safe
   `updateAll()`.
 - **`spe` CLI:** `init [--template single|multi]`, `pack --files |
-  --auto-files`, `repo build`, `test --trace` (with `expectError`),
-  `dev --files` (realpath-contained multi-file serving + graceful
-  `SIGINT`/`SIGTERM`), `bundle`, `run --trace`, `validate`
-  (mirrors/providers/settings + conditional count), `--help`, and
-  `--version`.
+  --auto-files`, `repo build`, `collection build`, `verify`,
+  `test --trace` (with `expectError`), `dev --files` (realpath-contained
+  multi-file serving + graceful `SIGINT`/`SIGTERM`), `bundle`,
+  `run --store-dir --trace`, `validate` (mirrors/providers/settings +
+  conditional count), `--help`, and `--version`.
 - **Benchmarks:** updated `tools/benchmark.mjs` and checked in
   `benchmarks/v0.5.0.txt`.
 

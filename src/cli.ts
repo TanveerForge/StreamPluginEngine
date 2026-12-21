@@ -23,12 +23,17 @@ import { ENGINE_API_VERSION, validateManifest } from "./manifest.js";
 import { PluginLoader } from "./loader.js";
 import { PluginManager } from "./manager.js";
 import {
+  REGISTRY_COLLECTION_FORMAT,
+  REGISTRY_COLLECTION_VERSION,
   REGISTRY_FEED_FORMAT,
   REGISTRY_FEED_VERSION,
   createRegistryEntry,
+  validateRegistryCollection,
+  validateRegistryFeed,
 } from "./registry.js";
 import { normalizeSourceResults } from "./results.js";
 import { PluginRuntime } from "./runtime.js";
+import { FileStoreBackend } from "./store-file.js";
 
 const RULE = "─".repeat(24);
 const CLI_VERSION = "0.5.0";
@@ -37,11 +42,13 @@ const HELP_TEXT = `StreamPluginEngine CLI (spe ${CLI_VERSION}, API v${ENGINE_API
 
 Usage:
   spe [list] [pluginsDir] [--plugins-dir <dir>]
-  spe run <pluginId> <operation> [jsonArgs] [--plugins-dir <dir>] [--trace]
+  spe run <pluginId> <operation> [jsonArgs] [--plugins-dir <dir>] [--store-dir <dir>] [--trace]
   spe validate <pluginDir | manifest.json>
   spe init <pluginId> [--dir <targetDir>] [--template single|multi]
   spe pack <pluginDir> --base-url <url> [--files a.js,lib/b.js | --auto-files] [--out <file>] [--tags a,b]
   spe repo build <pluginsDir> --base-url <url> [--out <file>]
+  spe collection build <outFile> --repos <url1,url2,...> [--name <name>]
+  spe verify <registry.json | collection.json>
   spe test <pluginDir> [--fixture <file.json>] [--trace]
   spe dev <pluginDir> [--port <port>] [--files a.js,lib/b.js]
   spe bundle <entry.ts> [--out <plugin.js>]
@@ -52,12 +59,15 @@ Usage:
 interface ParsedFlags {
   positional: string[];
   pluginsDir?: string;
+  storeDir?: string;
   dir?: string;
   template?: string;
   baseUrl?: string;
   out?: string;
   tags?: string;
   files?: string;
+  repos?: string;
+  name?: string;
   autoFiles: boolean;
   fixture?: string;
   port?: number;
@@ -115,6 +125,24 @@ function extractFlags(args: string[]): ParsedFlags {
     if (pd.val !== undefined) {
       flags.pluginsDir = pd.val;
       if (pd.skip) i += 1;
+      continue;
+    }
+    const sd = takeValue(arg, i, "--store-dir");
+    if (sd.val !== undefined) {
+      flags.storeDir = sd.val;
+      if (sd.skip) i += 1;
+      continue;
+    }
+    const rp = takeValue(arg, i, "--repos");
+    if (rp.val !== undefined) {
+      flags.repos = rp.val;
+      if (rp.skip) i += 1;
+      continue;
+    }
+    const nm = takeValue(arg, i, "--name");
+    if (nm.val !== undefined) {
+      flags.name = nm.val;
+      if (nm.skip) i += 1;
       continue;
     }
     const dr = takeValue(arg, i, "--dir");
@@ -224,6 +252,7 @@ async function runPlugin(
   argsJson?: string,
   pluginsDirArg?: string,
   trace = false,
+  storeDirArg?: string,
 ): Promise<void> {
   let args: unknown[] = [];
   if (argsJson !== undefined) {
@@ -259,6 +288,9 @@ async function runPlugin(
 
   const runtime = new PluginRuntime({
     logger: (id, message) => console.log(`  [${id}] ${message}`),
+    ...(storeDirArg
+      ? { storeBackend: new FileStoreBackend({ directory: storeDirArg }) }
+      : {}),
   });
 
   const manifest = found.manifest;
@@ -961,6 +993,100 @@ async function devServer(
   console.log(`Dev registry serving http://127.0.0.1:${port}/registry.json`);
 }
 
+async function buildCollectionFile(
+  outFileArg: string,
+  reposArg: string,
+  nameArg?: string,
+): Promise<void> {
+  const repositories = reposArg
+    .split(",")
+    .map((u) => u.trim())
+    .filter((u) => u.length > 0);
+  const candidate = {
+    format: REGISTRY_COLLECTION_FORMAT,
+    version: REGISTRY_COLLECTION_VERSION,
+    ...(nameArg ? { name: nameArg } : {}),
+    repositories,
+  };
+  const check = validateRegistryCollection(candidate);
+  if (!check.ok) {
+    console.error(`Invalid collection: ${check.errors.join("; ")}`);
+    process.exitCode = 1;
+    return;
+  }
+  const outPath = path.resolve(outFileArg);
+  await mkdir(path.dirname(outPath), { recursive: true });
+  await writeFile(outPath, `${JSON.stringify(check.collection, null, 2)}\n`, "utf8");
+  console.log(
+    `Built collection manifest (${check.collection.repositories.length} repositories) at ${outPath}`,
+  );
+}
+
+async function verifyFeedOrCollection(targetArg: string): Promise<void> {
+  const targetPath = path.resolve(targetArg);
+  let raw: string;
+  try {
+    raw = await readFile(targetPath, "utf8");
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+    return;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    console.error(`Invalid JSON: ${targetPath}`);
+    process.exitCode = 1;
+    return;
+  }
+  const fmt =
+    parsed !== null && typeof parsed === "object" && "format" in parsed
+      ? (parsed as { format?: unknown }).format
+      : undefined;
+  if (fmt === REGISTRY_COLLECTION_FORMAT) {
+    const check = validateRegistryCollection(parsed);
+    if (!check.ok) {
+      console.error(`INVALID collection: ${check.errors.join("; ")}`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(
+      `VALID collection: ${check.collection.name ?? "(unnamed)"} (${check.collection.repositories.length} repositories)`,
+    );
+    return;
+  }
+  if (fmt === REGISTRY_FEED_FORMAT) {
+    const check = validateRegistryFeed(parsed);
+    if (!check.ok) {
+      console.error(`INVALID registry feed: ${check.errors.join("; ")}`);
+      process.exitCode = 1;
+      return;
+    }
+    const seen = new Set<string>();
+    const dupes: string[] = [];
+    for (const p of check.feed.plugins) {
+      const k = `${p.id}@${p.version}`;
+      if (seen.has(k)) dupes.push(k);
+      seen.add(k);
+    }
+    if (dupes.length > 0) {
+      console.error(`INVALID registry feed: duplicate entries: ${dupes.join(", ")}`);
+      process.exitCode = 1;
+      return;
+    }
+    const pinnedManifests = check.feed.plugins.filter((p) => p.manifestSha256 !== undefined).length;
+    console.log(
+      `VALID registry feed: ${check.feed.plugins.length} plugin(s), ${pinnedManifests} with manifestSha256`,
+    );
+    return;
+  }
+  console.error(
+    `Unrecognized format '${String(fmt)}' in ${targetPath} (expected '${REGISTRY_FEED_FORMAT}' or '${REGISTRY_COLLECTION_FORMAT}')`,
+  );
+  process.exitCode = 1;
+}
+
 async function bundlePlugin(entryArg: string, outArg?: string): Promise<void> {
   const entryFile = path.resolve(entryArg);
   const outFile = path.resolve(
@@ -1011,12 +1137,12 @@ async function main(): Promise<void> {
     const [pluginId, operation, argsJson] = rest;
     if (!pluginId || !operation) {
       console.error(
-        "Usage: cli run <pluginId> <operation> [jsonArgs] [--plugins-dir <dir>] [--trace]",
+        "Usage: cli run <pluginId> <operation> [jsonArgs] [--plugins-dir <dir>] [--store-dir <dir>] [--trace]",
       );
       process.exitCode = 1;
       return;
     }
-    await runPlugin(pluginId, operation, argsJson, flags.pluginsDir, flags.trace);
+    await runPlugin(pluginId, operation, argsJson, flags.pluginsDir, flags.trace, flags.storeDir);
     return;
   }
 
@@ -1070,6 +1196,28 @@ async function main(): Promise<void> {
       return;
     }
     await buildRepoFeed(pluginsDir, flags.baseUrl, flags.out);
+    return;
+  }
+
+  if (command === "collection") {
+    const [sub, outFile] = rest;
+    if (sub !== "build" || !outFile || !flags.repos) {
+      console.error("Usage: spe collection build <outFile> --repos <url1,url2,...> [--name <name>]");
+      process.exitCode = 1;
+      return;
+    }
+    await buildCollectionFile(outFile, flags.repos, flags.name);
+    return;
+  }
+
+  if (command === "verify") {
+    const target = rest[0];
+    if (!target) {
+      console.error("Usage: spe verify <registry.json | collection.json>");
+      process.exitCode = 1;
+      return;
+    }
+    await verifyFeedOrCollection(target);
     return;
   }
 

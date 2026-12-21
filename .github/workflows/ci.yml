@@ -71,6 +71,7 @@ jobs:
               'adaptStremioManifest','stremioStreamsToSourceResults',
               'adaptVegaStreams','adaptVegaSettings','adaptNuvioStreams',
               'nativeAesCbcEncryptHex','nativePbkdf2Sha256Hex','ENGINE_API_VERSION',
+              'FileStoreBackend','parseMpd','parseSubtitles','srtToVtt',
             ]) {
               if (!names.includes(required)) throw new Error('missing export: ' + required);
             }
@@ -78,8 +79,8 @@ jobs:
               './dist/src/manifest.js','./dist/src/loader.js','./dist/src/manager.js',
               './dist/src/runtime.js','./dist/src/http.js','./dist/src/network.js',
               './dist/src/phase5.js','./dist/src/results.js','./dist/src/coordinator.js',
-              './dist/src/store.js','./dist/src/registry.js','./dist/src/sdk.js',
-              './dist/src/compat.js','./dist/src/crypto-host.js',
+              './dist/src/store.js','./dist/src/store-file.js','./dist/src/registry.js',
+              './dist/src/sdk.js','./dist/src/compat.js','./dist/src/crypto-host.js',
             ]) {
               await import(sub);
             }
